@@ -1,0 +1,67 @@
+# Changelog
+
+## [0.2.9] - 2026-12-20
+- Licensed under Apache-2.0: `LICENSE` (canonical text, verified by hash in `check_release.py`), `NOTICE`, `license` field in `plugin.json` and the marketplace entry, SPDX headers in the Python scripts.
+
+## [0.2.8] - 2026-12-20
+- Repository moved to the Guelzim Toolbox AI marketplace layout: the plugin lives in `plugins/3brains/` and `marketplace.json` is at the repository root (`source: ./plugins/3brains`). `check_release.py` finds the marketplace file in either layout. `plugin.json` gains `homepage` and `repository`.
+
+## [0.2.7] - 2026-12-20
+- Fixed: README title still showed v0.2.4 in 0.2.5 and 0.2.6. `check_release.py` now fails if the README title version differs from `plugin.json`, so it cannot drift again.
+
+## [0.2.6] - 2026-12-20
+- Context control: `b3 run` in implement and remediate modes now returns only the last 3000 characters of the agent transcript (plus the status block and changed-file list) and points to `OUTPUT_FILE` for the rest. Plan and review modes still return up to 60000 characters. Override with `B3_MAX_OUT_IMPLEMENT` and `B3_MAX_OUT`.
+- 2 tests (45 total).
+
+## [0.2.5] - 2026-12-20
+- agy read-only allow list extended with `cut`, `nl`, `diff`, `du`, `basename`, `dirname`, `realpath`, `readlink` (26 rules). Existing installs pick up the new rules on the next `setup-agy` or `agy-permissions apply`; existing entries are never reordered or removed. Note: `cut`, `nl` and `diff` can print the contents of any file agy can reach.
+
+## [0.2.4] - 2026-12-20
+- Marketplace renamed to `guelzim-toolbox-ai` ("Guelzim Toolbox AI"). Marketplace names must be kebab-case, so the display name is carried in `metadata.description`. Install with `3brains@guelzim-toolbox-ai`. Remove any install made from the old `tarik-tools` marketplace first.
+
+## [0.2.3] - 2026-12-20
+
+### Added
+- `b3.py setup-agy [--with-readers] [--if-needed]`: applies the base read-only agy rules when missing, then verifies them with one headless probe. `--if-needed` is a no-op while the rules and a passing probe marker are in place. A failed probe returns `PROBE_FAILED` with the next step.
+- `/3brains-setup` skill for one-step setup.
+- `/3brains` runs `setup-agy --if-needed` in Phase 0 when agy is used, so read-only access is configured automatically (base rules only; `--with-readers` always needs the user's agreement).
+- 3 tests (42 total).
+
+## [0.2.2] - 2026-12-20
+
+### Fixed
+- `b3 run` no longer reports `STATUS: OK` when an agent exits 0 with no output. A headless permission denial (agy "auto-denied" / "cannot prompt") now returns `STATUS: PERMISSION_DENIED` (exit 15) with the exact fix command; any other silent agy run, or a silent Codex review, returns `STATUS: EMPTY_OUTPUT` (exit 12). Neither is recorded as a usage limit and neither triggers failover.
+
+### Added
+- `b3.py doctor --probe`: one cheap headless agy call that verifies agy can actually run commands.
+- `b3.py agy-permissions ... --with-readers`: opt-in `cat`, `head`, `tail` rules (they can read any file, secrets included).
+- Protocol: never re-run an agent with the same brief and settings after exit 12 or 15; fix the cause once, retry at most once.
+- 5 tests (39 total).
+
+## [0.2.1] - 2026-12-20
+
+### Added
+- `b3.py agy-permissions check|apply|print [--with-deny]`: merges read-only allow rules (specific git subcommands and safe inspection commands) into `~/.gemini/antigravity-cli/settings.json` (`B3_AGY_SETTINGS` overrides the path). Preserves existing keys, writes a timestamped backup, validates before replacing, and refuses to touch invalid JSON. `--with-deny` also adds deny rules for `git push`, `git commit`, `rm -rf` and `sudo`.
+- `/3brains-doctor` reports whether the agy read-only rules are present.
+- 4 tests for the above (34 total).
+
+## [0.2.0] - 2026-12-20
+
+### Added
+- `scripts/b3.py`: deterministic helpers. Failure classification (limit, transient, error), usage-limit state with reset tracking, `run` wrapper for Codex and agy with timeouts, retry and scope checks, parallel worktree split with patch collect and apply, quality gates (tests, lint, secret scan, optional SAST and audits), run log, guard control, doctor.
+- `hooks/hooks.json` and `scripts/guard.py`: PreToolUse guard that blocks commits, pushes, deploys and out-of-scope or secret-path writes while a run is active.
+- `3brains-doctor` skill: preflight checks.
+- `tests/`: 30 tests with fake `codex` and `agy` CLIs covering limits, failover state, split and guard.
+- Release hygiene: CHANGELOG, marketplace manifest, CI, `scripts/check_release.py`.
+
+### Changed
+- Single `3brains` skill with full (default) and `--lite` modes; `3brains-lite` is an alias.
+- Single-source protocol and review rubric; no more duplicated protocol file.
+- Codex and Antigravity are invoked through `b3.py` instead of haiku wrapper agents (`agy-architect` and `codex-developer` removed).
+- `security-reviewer` accepts `GATES:`; Codex read-only review is the fallback reviewer.
+
+## [0.1.1] - 2026-12-20
+- Author set to Tarik GUELZIM.
+
+## [0.1.0] - 2026-12-20
+- Initial release: four agents, `3brains` and `3brains-lite` skills.

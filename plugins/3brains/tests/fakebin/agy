@@ -1,0 +1,42 @@
+#!/usr/bin/env python3
+"""Fake codex/agy CLI. Behaviour is selected by FAKE_MODE; calls are logged to FAKE_LOG."""
+import os, sys, pathlib
+name = pathlib.Path(sys.argv[0]).name
+mode = os.environ.get("FAKE_MODE", "ok")
+log = os.environ.get("FAKE_LOG")
+if log:
+    with open(log, "a") as f:
+        f.write(name + "\n")
+if "--version" in sys.argv:
+    print(f"{name} 0.0.0-fake"); sys.exit(0)
+if "--help" in sys.argv:
+    print("usage: --sandbox --model --effort"); sys.exit(0)
+counter = pathlib.Path(os.environ.get("FAKE_COUNTER", ".fake_counter"))
+n = int(counter.read_text()) if counter.exists() else 0
+counter.write_text(str(n + 1))
+if mode == "ok":
+    w = os.environ.get("FAKE_WRITE")
+    if w:
+        p = pathlib.Path(w); p.parent.mkdir(parents=True, exist_ok=True); p.write_text("generated\n")
+    print("done: implemented"); sys.exit(0)
+if mode == "limit_daily":
+    print("You've hit your usage limit. Resets in 3 hours.", file=sys.stderr); sys.exit(1)
+if mode == "limit_weekly":
+    print("weekly usage limit reached. Try again at 2099-01-01T00:00:00Z", file=sys.stderr); sys.exit(1)
+if mode == "transient_then_ok":
+    if n == 0:
+        print("HTTP 429 Too Many Requests", file=sys.stderr); sys.exit(1)
+    print("done after retry"); sys.exit(0)
+if mode == "server_down":
+    print("HTTP 503 Service overloaded", file=sys.stderr); sys.exit(1)
+if mode == "perm_denied":
+    print('jetski: no output produced \u2014 a tool required the "command" permission that headless mode cannot prompt for, so it was auto-denied. Add an allow-rule under permissions.allow in settings.json (e.g. command(<target>)). Alternatively, re-run with --dangerously-skip-permissions to auto-approve all tools.', file=sys.stderr); sys.exit(0)
+if mode == "big":
+    print("line\n" * 20000 + "FINAL SUMMARY: all done"); sys.exit(0)
+if mode == "empty":
+    sys.exit(0)
+if mode == "error":
+    print("fatal: unknown option --bogus", file=sys.stderr); sys.exit(2)
+if mode == "scope_violation":
+    pathlib.Path("outside.txt").write_text("x\n"); print("done"); sys.exit(0)
+sys.exit(3)

@@ -1,0 +1,18 @@
+name: check
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: 3brains tests
+        working-directory: plugins/3brains
+        run: python3 -m unittest discover -s tests -v
+      - name: 3brains release check
+        working-directory: plugins/3brains
+        run: python3 scripts/check_release.py

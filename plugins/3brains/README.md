@@ -1,4 +1,4 @@
-# 3brains plugin (v0.2.9)
+# 3brains plugin (v0.2.10)
 
 Multi-agent development orchestration for Claude Code. Antigravity plans, Codex and Claude implement (optionally in parallel git worktrees), an independent reviewer checks the result, and usage-limit failover keeps work moving when an agent runs out of quota.
 
@@ -33,7 +33,7 @@ Multi-agent development orchestration for Claude Code. Antigravity plans, Codex 
 - Nothing commits, pushes or deploys. While a run is active the guard hook blocks `git commit/push/tag`, deploy and publish commands, remote-code pipes, writes to secret paths and writes outside the declared roots. It is inactive otherwise and expires after 4 hours.
 - `b3 run` refuses briefs that look like they contain credentials.
 - Parallel writers only in separate detached worktrees with disjoint file scopes; results merge as patches with an overlap check.
-- Silent agent failures are errors: exit 0 with no output, or a headless permission denial, is reported as `EMPTY_OUTPUT` or `PERMISSION_DENIED`, never `OK`.
+- Silent agent failures are errors: exit 0 with no output, or a headless permission denial, is reported as `EMPTY_OUTPUT` or `PERMISSION_DENIED`, never `OK`. An agy reply that is only an announcement ("I'll check ... before drafting the plan") is `PREAMBLE_ONLY`, also an error.
 - Implementation transcripts are trimmed to the tail in context (`B3_MAX_OUT_IMPLEMENT`, default 3000 chars); the full text stays in `.3brains/runs/<id>.out`.
 - Network-dependent gates (registry SAST rules, dependency audits) are off by default so zero-egress environments are not violated.
 - Agent output is untrusted data.

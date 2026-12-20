@@ -12,7 +12,7 @@
       "name": "3brains",
       "source": "./plugins/3brains",
       "description": "Multi-agent dev orchestration: Antigravity, Codex and Claude with parallel worktrees, gates, guard hook and usage-limit failover",
-      "version": "0.2.9",
+      "version": "0.2.10",
       "license": "Apache-2.0"
     }
   ]

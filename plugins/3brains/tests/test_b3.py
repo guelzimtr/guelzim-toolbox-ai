@@ -151,6 +151,25 @@ class TestSilentFailures(Base):
         self.assertEqual(r.returncode, b3.EXIT_ERROR)
         self.assertIn("STATUS: EMPTY_OUTPUT", r.stdout)
 
+    def test_preamble_only_agy_output_is_a_failure(self):
+        r = self.b3("run", "agy", "--mode", "plan", "--brief", str(self.tmp / "brief.md"), mode="preamble")
+        self.assertEqual(r.returncode, b3.EXIT_ERROR, r.stdout)
+        self.assertIn("STATUS: PREAMBLE_ONLY", r.stdout)
+        s = json.loads(self.b3("runlog", "summary").stdout)
+        self.assertIn("agy:PREAMBLE_ONLY", s["by_agent_status"])
+
+    def test_short_real_plan_summary_is_not_a_preamble(self):
+        r = self.b3("run", "agy", "--mode", "plan", "--brief", str(self.tmp / "brief.md"), mode="plan_summary")
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertIn("STATUS: OK", r.stdout)
+
+    def test_is_preamble_only_unit(self):
+        self.assertTrue(b3.is_preamble_only("I'll check the repository metadata before drafting the execution plan."))
+        self.assertFalse(b3.is_preamble_only(""))
+        self.assertFalse(b3.is_preamble_only("I'll do it.\n\n# Plan\n- step one"))
+        self.assertFalse(b3.is_preamble_only("x" * 500))
+        self.assertFalse(b3.is_preamble_only("done: implemented"))
+
     def test_empty_codex_review_is_a_failure_but_implement_may_be_silent(self):
         r = self.b3("run", "codex", "--mode", "review", "--brief", str(self.tmp / "brief.md"), mode="empty")
         self.assertEqual(r.returncode, b3.EXIT_ERROR)
@@ -163,6 +182,14 @@ class TestSilentFailures(Base):
         bad = self.b3("doctor", "--probe", mode="perm_denied")
         self.assertEqual(bad.returncode, 1)
         self.assertIn("FAIL  agy headless probe", bad.stdout)
+        mixed = self.b3("doctor", "--probe", mode="perm_with_output")
+        self.assertIn("FAIL  agy headless probe", mixed.stdout)
+        self.assertIn("auto-denied", mixed.stdout)
+
+    def test_doctor_probe_preamble_is_inconclusive_not_pass(self):
+        r = self.b3("doctor", "--probe", mode="preamble")
+        self.assertIn("WARN  agy headless probe", r.stdout)
+        self.assertNotIn("PASS  agy headless probe", r.stdout)
 
 
 class TestOutputCaps(Base):
@@ -382,7 +409,16 @@ class TestSetupAgy(Base):
         out = json.loads(r.stdout)
         self.assertEqual(out["status"], "PROBE_FAILED")
         self.assertIn("--with-readers", out["hint"])
+        self.assertIn("auto-denied", out["probe"])
         self.assertFalse((self.repo / ".3brains" / "agy_probe_ok").exists())
+
+    def test_inconclusive_probe_is_ok_but_unverified_and_retried_once(self):
+        r = self.b3("setup-agy", mode="preamble")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        out = json.loads(r.stdout)
+        self.assertEqual(out["status"], "ok")
+        self.assertFalse(out["verified"])
+        self.assertEqual(self.agy_calls(), 2)
 
     def test_invalid_settings_not_touched(self):
         self.settings.parent.mkdir(parents=True)

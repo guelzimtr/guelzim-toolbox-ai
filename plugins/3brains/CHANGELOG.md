@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.2.10] - 2026-12-20
+- New `PREAMBLE_ONLY` status (exit 12): an agy run that exits 0 with only a short announcement and no result is a failure, not `OK`. Seen in real runs, where it was silently accepted.
+- `agy` probe (`doctor --probe`, `setup-agy`) hardened: a permission-denial message anywhere in the output is a FAIL even when agy also printed text; the probe asks for a command result, retries once when agy only announces a step, and reports WARN (inconclusive) instead of PASS. `setup-agy` returns `ok` with `verified: false` in that case. The failure detail now quotes the denied command, and the hint recommends `--with-readers` only for `cat`, `head` or `tail`.
+- Protocol: `PREAMBLE_ONLY` handling. 4 new tests.
+
 ## [0.2.9] - 2026-12-20
 - Licensed under Apache-2.0: `LICENSE` (canonical text, verified by hash in `check_release.py`), `NOTICE`, `license` field in `plugin.json` and the marketplace entry, SPDX headers in the Python scripts.
 

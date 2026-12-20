@@ -21,7 +21,7 @@ import uuid
 from pathlib import Path
 
 UTC = dt.timezone.utc
-VERSION = "0.2.9"
+VERSION = "0.2.10"
 
 EXIT_OK, EXIT_REFUSED, EXIT_LIMIT, EXIT_TRANSIENT, EXIT_ERROR, EXIT_SCOPE, EXIT_CONFLICT, EXIT_PERMISSION = 0, 3, 10, 11, 12, 13, 14, 15
 
@@ -162,6 +162,16 @@ ISO_RE = re.compile(
     re.I,
 )
 RETRY_AFTER_RE = re.compile(r"retry[- ]after[:= ]+(\d+)", re.I)
+PREAMBLE_RE = re.compile(r"(?i)^(i'll|i will|i'm going to|i am going to|i need to|let me|first,? (?:i'll|i will|let me)|before )")
+STRUCT_RE = re.compile(r"(?m)^\s*(#{1,6} |[-*] |\d+[.)] |```)")
+
+
+def is_preamble_only(text):
+    """True when an agent replied with only a short announcement ("I'll check ... before drafting the plan")."""
+    t = (text or "").strip()
+    return bool(t) and len(t) < 400 and len(t.splitlines()) <= 3 and bool(PREAMBLE_RE.match(t)) and not STRUCT_RE.search(t)
+
+
 PERM_RE = re.compile(r"cannot prompt|auto-?denied|permission[^\n]{0,30}denied|dangerously-skip-permissions|required (?:a|the) \"?\w+\"? permission", re.I)
 
 
@@ -400,6 +410,12 @@ def cmd_run(a):
               ("RAW", (err.strip().splitlines() or [""])[-1][:300]),
               ("NOTE", "agent exited 0 but produced no output; treated as a failure, not a result")])
         runlog_add({**entry, "status": "EMPTY_OUTPUT"}, workdir)
+        return EXIT_ERROR
+    if code == 0 and not timed_out and agent == "agy" and is_preamble_only(out):
+        emit([("STATUS", "PREAMBLE_ONLY"), ("AGENT", agent), ("EXIT", code), ("RAW", out.strip()[:300]),
+              ("NOTE", "agent printed only an announcement and no result; treated as a failure, not a plan. "
+                       "Retry once; if it repeats, fail over to another planner")])
+        runlog_add({**entry, "status": "PREAMBLE_ONLY"}, workdir)
         return EXIT_ERROR
     if kind == "LIMIT":
         rec = limits_record(agent, verdict["reset_seconds"], verdict["scope"], verdict["raw"], workdir)
@@ -712,17 +728,27 @@ def cmd_agy_permissions(a):
 
 
 def agy_probe(cwd):
-    """One cheap headless agy call; returns (PASS|FAIL|WARN, detail)."""
-    try:
-        pr = subprocess.run(["agy", "--mode", "plan", "-p", "Run `git status` and reply with its first line only."],
-                            cwd=cwd, capture_output=True, text=True, timeout=180)
-    except Exception as e:  # noqa: BLE001
-        return "WARN", str(e)
-    if PERM_RE.search(pr.stderr + "\n" + pr.stdout) and not pr.stdout.strip():
-        return "FAIL", "commands are auto-denied in headless mode; run: b3.py setup-agy"
-    if not pr.stdout.strip():
-        return "FAIL", "agy exited with no output"
-    return "PASS", pr.stdout.strip().splitlines()[0][:80]
+    """Headless agy call; returns (PASS|WARN|FAIL, detail). Retries once when the reply is inconclusive."""
+    detail = ""
+    for _ in range(2):
+        try:
+            pr = subprocess.run(["agy", "--mode", "plan", "-p",
+                                 "Run `git rev-parse --is-inside-work-tree` and reply with its output only."],
+                                cwd=cwd, capture_output=True, text=True, timeout=180)
+        except Exception as e:  # noqa: BLE001
+            return "WARN", str(e)
+        both = pr.stderr + "\n" + pr.stdout
+        denied = next((l.strip()[:200] for l in both.splitlines() if PERM_RE.search(l)), "")
+        if denied:
+            return "FAIL", "commands are auto-denied in headless mode: " + denied
+        if not pr.stdout.strip():
+            return "FAIL", "agy exited with no output"
+        first = pr.stdout.strip().splitlines()[0][:80]
+        if is_preamble_only(pr.stdout):
+            detail = "inconclusive, agy only announced a step: " + first
+            continue
+        return "PASS", first
+    return "WARN", detail
 
 
 def cmd_setup_agy(a):
@@ -753,16 +779,15 @@ def cmd_setup_agy(a):
             return EXIT_ERROR
         applied = json.loads(buf.getvalue())
     st, detail = agy_probe(os.getcwd())
-    if st == "PASS":
+    if st in ("PASS", "WARN"):
         marker.write_text(iso(now()) + "\n")
-        print(json.dumps({"status": "ok", "applied": applied, "probe": detail}, indent=2))
+        print(json.dumps({"status": "ok", "applied": applied, "probe": detail, "verified": st == "PASS"}, indent=2))
         return 0
     if marker.exists():
         marker.unlink()
-    hint = ("the base read-only rules were not enough. If you accept that agy can then read any file it can reach "
-            "(secrets included), run: b3.py setup-agy --with-readers. Otherwise run agy interactively once, see which "
-            "command prompts, and add that exact command(...) rule.") if not a.with_readers else \
-           "still failing with readers allowed. Run agy interactively once, see which command prompts, and add that exact command(...) rule."
+    hint = ("the denied command is quoted in `probe`. Add that exact command(...) rule to permissions.allow. Use "
+            "--with-readers only if the denied command is cat, head or tail: it lets agy read any file it can reach "
+            "(secrets included). If the denial persists with the rule present, check which settings file agy reads.")
     print(json.dumps({"status": "PROBE_FAILED", "applied": applied, "probe": detail, "hint": hint}, indent=2))
     return 1
 

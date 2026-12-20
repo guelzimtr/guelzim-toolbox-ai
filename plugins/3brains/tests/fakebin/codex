@@ -31,6 +31,12 @@ if mode == "server_down":
     print("HTTP 503 Service overloaded", file=sys.stderr); sys.exit(1)
 if mode == "perm_denied":
     print('jetski: no output produced \u2014 a tool required the "command" permission that headless mode cannot prompt for, so it was auto-denied. Add an allow-rule under permissions.allow in settings.json (e.g. command(<target>)). Alternatively, re-run with --dangerously-skip-permissions to auto-approve all tools.', file=sys.stderr); sys.exit(0)
+if mode == "preamble":
+    print("I'll check the repository metadata to confirm the workspace setup before drafting the execution plan."); sys.exit(0)
+if mode == "perm_with_output":
+    print("I'll look at the repository first."); print('a tool required the "command" permission that headless mode cannot prompt for, so it was auto-denied.', file=sys.stderr); sys.exit(0)
+if mode == "plan_summary":
+    print("I have created the implementation plan in implementation_plan.md"); sys.exit(0)
 if mode == "big":
     print("line\n" * 20000 + "FINAL SUMMARY: all done"); sys.exit(0)
 if mode == "empty":

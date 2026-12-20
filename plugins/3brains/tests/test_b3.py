@@ -58,8 +58,8 @@ class TestClassify(unittest.TestCase):
         self.assertEqual(c("error at line 502 of parser.c")["kind"], "ERROR")
 
     def test_secret_scan(self):
-        self.assertIn("aws-access-key", b3.scan_secrets("key=AKIAABCDEFGHIJKLMNOP"))
-        self.assertEqual(b3.scan_secrets("plain text"), [])
+        self.assertIn("aws-access-key", b3.detect_leaks("key=AKIAABCDEFGHIJKLMNOP"))
+        self.assertEqual(b3.detect_leaks("plain text"), [])
 
 
 class TestRun(Base):

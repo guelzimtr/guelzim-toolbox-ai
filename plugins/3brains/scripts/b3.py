@@ -114,7 +114,7 @@ def read_json(path, default):
 
 
 # ------------------------------------------------------------ secret scan
-SECRET_PATTERNS = [
+LEAK_RULES = [
     ("aws-access-key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
     ("private-key", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")),
     ("github-token", re.compile(r"\bgh[pousr]_[A-Za-z0-9]{36,}\b")),
@@ -124,9 +124,10 @@ SECRET_PATTERNS = [
 ]
 
 
-def scan_secrets(text):
+def detect_leaks(text):
+    # Returns only fixed rule ids, never matched text, so results are safe to print.
     hits = []
-    for name, rx in SECRET_PATTERNS:
+    for name, rx in LEAK_RULES:
         if rx.search(text):
             hits.append(name)
     return hits
@@ -339,7 +340,7 @@ def cmd_run(a):
     workdir = str(Path(a.workdir or os.getcwd()).resolve())
     brief_text = Path(a.brief).read_text()
     run_id = time.strftime("%Y%m%dT%H%M%S") + "-" + uuid.uuid4().hex[:6]
-    hits = scan_secrets(brief_text)
+    hits = detect_leaks(brief_text)
     if hits:
         emit([("STATUS", "REFUSED"), ("AGENT", agent), ("REASON", "brief appears to contain credentials: " + ",".join(hits))])
         return EXIT_REFUSED
@@ -578,7 +579,7 @@ def cmd_gates(a):
         if not ran:
             results.append({"name": "lint", "status": "skipped", "detail": "no linter available"})
     if want("secrets"):
-        hits = scan_secrets(added_lines(cwd))
+        hits = detect_leaks(added_lines(cwd))
         results.append({"name": "secrets:builtin", "status": "fail" if hits else "pass", "detail": ",".join(hits)})
         if shutil.which("gitleaks"):
             results.append(run_gate("secrets:gitleaks", ["gitleaks", "detect", "--no-banner", "--redact", "--no-git"], cwd))

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Fake codex/agy CLI. Behaviour is selected by FAKE_MODE; calls are logged to FAKE_LOG."""
-import os, sys, pathlib
+import os, sys, pathlib, subprocess, time
 name = pathlib.Path(sys.argv[0]).name
 mode = os.environ.get("FAKE_MODE", "ok")
 log = os.environ.get("FAKE_LOG")
@@ -14,6 +14,51 @@ if "--help" in sys.argv:
 counter = pathlib.Path(os.environ.get("FAKE_COUNTER", ".fake_counter"))
 n = int(counter.read_text()) if counter.exists() else 0
 counter.write_text(str(n + 1))
+if os.environ.get("FAKE_BRIEF"):
+    brief = sys.argv[sys.argv.index("-p") + 1] if "-p" in sys.argv else sys.stdin.read()
+    pathlib.Path(os.environ["FAKE_BRIEF"]).write_text(brief)
+probe = "-p" in sys.argv and "reply with its output only" in sys.argv[sys.argv.index("-p") + 1]
+if mode == "ok" and probe:
+    print(subprocess.run(["git", "rev-parse", "--is-inside-work-tree"], capture_output=True, text=True).stdout.strip())
+    sys.exit(0)
+if mode == "wrong_probe":
+    print("false"); sys.exit(0)
+if mode == "nonzero_probe":
+    print("true"); sys.exit(1)
+if mode == "structured_plan":
+    print("# Plan\n- Update a/x.txt.\n- Run tests."); sys.exit(0)
+if mode == "child":
+    subprocess.Popen([sys.executable, "-c",
+                      "import time, pathlib; pathlib.Path('child-started').touch(); time.sleep(2); pathlib.Path('late-write').touch()"])
+    time.sleep(10); sys.exit(0)
+if mode == "detached_output_child":
+    subprocess.Popen([sys.executable, "-c",
+                      "import time, pathlib; pathlib.Path('child-started').touch(); time.sleep(1); pathlib.Path('late-write').touch()"],
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    end = time.monotonic() + 2
+    while not pathlib.Path("child-started").exists() and time.monotonic() < end:
+        time.sleep(0.01)
+    print("done"); sys.exit(0)
+if mode.startswith("escaped_"):
+    # leaves the process group but keeps stdout and stderr open
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(20)"], start_new_session=True)
+    if mode != "escaped_empty":
+        print("partial \u00e9 result", flush=True)
+    pathlib.Path("child-pid.tmp").write_text(str(child.pid)); os.replace("child-pid.tmp", "child-pid")
+    if mode in ("escaped_after_done", "escaped_empty"):
+        sys.exit(0)
+    if mode == "escaped_transient":
+        print("HTTP 429 Too Many Requests", file=sys.stderr); sys.exit(1)
+    time.sleep(20); sys.exit(0)
+if mode == "quoted_limit":
+    # a transcript that quotes limit messages, then an unrelated failure at the end
+    print("You've hit your usage limit. Resets in 3 hours.\n" + "running step\n" * 30
+          + "AssertionError: token limit reached\nfatal: unknown option --bogus", file=sys.stderr); sys.exit(2)
+if mode == "invalid_utf8":
+    pathlib.Path("outside.txt").write_text("x\n")
+    os.write(1, b"done: \xff\n")
+    os.write(2, b"diagnostic: \xfe\n")
+    sys.exit(0)
 if mode == "ok":
     w = os.environ.get("FAKE_WRITE")
     if w:
@@ -45,4 +90,17 @@ if mode == "error":
     print("fatal: unknown option --bogus", file=sys.stderr); sys.exit(2)
 if mode == "scope_violation":
     pathlib.Path("outside.txt").write_text("x\n"); print("done"); sys.exit(0)
+if mode in ("transient_after_write", "error_after_write"):
+    pathlib.Path(os.environ["FAKE_WRITE"]).write_text("generated\n")
+    print("HTTP 429 rate limit" if mode.startswith("transient") else "fatal: boom", file=sys.stderr); sys.exit(1)
+if mode == "commit":
+    import subprocess
+    pathlib.Path(os.environ["FAKE_WRITE"]).write_text("generated\n")
+    subprocess.run(["git", "add", "-A"], check=True); subprocess.run(["git", "commit", "-qm", "agent"], check=True)
+    print("done"); sys.exit(0)
+if mode == "break_git":
+    pathlib.Path(".git/index").write_bytes(b"corrupt"); print("done"); sys.exit(0)
+if mode == "limit_after_write":
+    pathlib.Path(os.environ["FAKE_WRITE"]).write_text("generated\n")
+    print("You've hit your usage limit. Resets in 3 hours.", file=sys.stderr); sys.exit(1)
 sys.exit(3)

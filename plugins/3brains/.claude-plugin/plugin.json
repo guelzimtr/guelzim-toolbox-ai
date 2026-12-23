@@ -1,6 +1,6 @@
 {
   "name": "3brains",
-  "version": "0.2.10",
+  "version": "0.3.0",
   "description": "Multi-agent development orchestration: Antigravity plans, Codex and Claude implement (optionally in parallel worktrees), independent review, with usage-limit failover. Includes the 3brains (full rigor) and 3brains-lite (agile) skills.",
   "author": {
     "name": "Tarik GUELZIM",

@@ -1,0 +1,3 @@
+{
+  "test_cmd": "cd plugins/3brains && python3 -m unittest discover -s tests && python3 scripts/check_release.py"
+}

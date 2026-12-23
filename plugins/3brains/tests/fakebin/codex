@@ -39,6 +39,16 @@ if mode == "detached_output_child":
     while not pathlib.Path("child-started").exists() and time.monotonic() < end:
         time.sleep(0.01)
     print("done"); sys.exit(0)
+if mode == "escaped_child":
+    # leaves the process group but keeps stdout and stderr open
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(20)"], start_new_session=True)
+    print("partial \u00e9 result", flush=True)
+    pathlib.Path("child-pid.tmp").write_text(str(child.pid)); os.replace("child-pid.tmp", "child-pid")
+    time.sleep(20); sys.exit(0)
+if mode == "quoted_limit":
+    # a transcript that quotes limit messages, then an unrelated failure at the end
+    print("You've hit your usage limit. Resets in 3 hours.\n" + "running step\n" * 30
+          + "AssertionError: token limit reached\nfatal: unknown option --bogus", file=sys.stderr); sys.exit(2)
 if mode == "invalid_utf8":
     pathlib.Path("outside.txt").write_text("x\n")
     os.write(1, b"done: \xff\n")

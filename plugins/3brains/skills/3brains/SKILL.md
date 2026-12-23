@@ -54,7 +54,7 @@ Tell the user in one line who is implementing, the scope and any split worktree 
 
 Tell the user in one line that Claude is running the gates and who is reviewing the merged result.
 
-- Run `python3 "$B3" gates` on the merged result.
+- Run `python3 "$B3" gates` on the merged result. `INCOMPLETE` (exit 16) means no tests ran: rerun with the project's test command (`--test-cmd`) or report that the change is untested.
 - Full: `security-reviewer` always (`EFFORT: high`, opus) with objective, approved plan, changed files, diffs, `GATES:`, `AUTHOR:` and `CONTRACT:`.
 - Lite: S self-review the diff; M self-review against the acceptance checks and call the reviewer (`EFFORT: medium`) only if a risk surfaced; L reviewer as in full mode.
 - Lite: only BLOCKING findings and failed gates trigger remediation; the rest become follow-ups.

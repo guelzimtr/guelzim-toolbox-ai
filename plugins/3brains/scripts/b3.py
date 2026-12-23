@@ -33,7 +33,7 @@ except ImportError:
 UTC = dt.timezone.utc
 VERSION = "0.2.10"
 
-EXIT_OK, EXIT_REFUSED, EXIT_LIMIT, EXIT_TRANSIENT, EXIT_ERROR, EXIT_SCOPE, EXIT_CONFLICT, EXIT_PERMISSION = 0, 3, 10, 11, 12, 13, 14, 15
+EXIT_OK, EXIT_REFUSED, EXIT_LIMIT, EXIT_TRANSIENT, EXIT_ERROR, EXIT_SCOPE, EXIT_CONFLICT, EXIT_PERMISSION, EXIT_INCOMPLETE = 0, 3, 10, 11, 12, 13, 14, 15, 16
 
 
 # ---------------------------------------------------------------- utilities
@@ -227,17 +227,26 @@ def detect_leaks(text):
 
 
 # ------------------------------------------------------------ classification
+# What a provider says when an allowance is used up. A bare "token limit" is not enough: tests, source
+# code and context-size errors say that too.
 STRONG_RE = re.compile(
-    r"(usage|quota|daily|weekly|monthly|credits?|message|token)s?[ _-]*limit"
-    r"|limit[ _-]*(reached|exceeded|hit)"
-    r"|(quota|credits?)[ _-]*(exceeded|exhausted|depleted)"
-    r"|out of (usage|credits)"
-    r"|hit your .{0,30}limit"
-    r"|exceeded your (current )?quota"
-    r"|insufficient[_ ]quota",
+    r"\b(?:hit|reached|exceeded|exhausted) your (?!(?:max\w* )?(?:token|context|output|input|time|size|retry|recursion|memory)\b)"
+    r"[^\n]{0,40}?\b(?:limit|quota|capacity|credits?)\b"
+    r"|\b(?:usage|quota|(?:daily|weekly|monthly)(?: \w+)?|session|hour|credits?|message)[ _-]limit(?: has been| was|:)?[ _-]*(?:reached|exceeded|hit)\b"
+    r"|\b(?:reached|exceeded|hit) the (?:usage|quota|daily|weekly|monthly)\b[^\n]{0,20}\blimit\b"
+    r"|\b(?:quota|credits?)(?: has been| have been| was|:)?[ _-]*(?:exceeded|exhausted|depleted|reached)\b"
+    r"|\bout of (?:usage|credits)\b"
+    r"|\binsufficient[_ ]quota\b",
     re.I,
 )
-RATE_RE = re.compile(r"rate[ _-]?limit", re.I)
+RATE_RE = re.compile(r"\brate[ _-]?limit(?:s|ed|ing)?(?:\b|_)|resource[ _](?:has been )?exhausted", re.I)
+# Test failures, tracebacks, diffs and search results quoted in a transcript are not provider messages.
+NOISE_RE = re.compile(
+    r"\b(?:Assertion|Value|Type|Key|Name|Index|Attribute|Syntax)Error\b|\bassert\w*\b|\bexpected\b|\bdef \w+\(|\btest_\w+"
+    r"|^\s*(?:E\s{2,}|[+\-]\s*\S|#|//|>|FAIL|PASS|ok\b|not ok\b|File \"|\d+[:|](?!\d))"
+    r"|^\s*[\w./-]+\.\w{1,5}:\d+",
+)
+FINAL_LINES = 20  # a CLI prints the error that ended the run at the end of a stream
 SERVER_RE = re.compile(
     r"\b(?:http|status|status code|error code|code)\b[ :=/]*[\w.]{0,6}[ :=]*\b(?:429|50[0234])\b"
     r"|\b(?:429|50[0234])\s+(?:too many|service|bad gateway|gateway|internal)"
@@ -286,13 +295,28 @@ def parse_reset_seconds(text):
     return None
 
 
+def final_lines(text):
+    return "\n".join([line for line in text.splitlines() if line.strip()][-FINAL_LINES:])
+
+
 def classify(text, code=1, timed_out=False):
     """Return dict(kind=OK|LIMIT|TRANSIENT|ERROR, scope, reset_seconds, rate_limited, raw)."""
     if code == 0 and not timed_out:
         return {"kind": "OK", "scope": "unknown", "reset_seconds": None, "rate_limited": False, "raw": ""}
-    tail = text[-6000:]
-    secs = parse_reset_seconds(tail)
-    low = tail.lower()
+    lines = text[-6000:].splitlines()
+
+    def find(rx):
+        """Index of the last provider message matching rx, or None."""
+        return next((i for i in range(len(lines) - 1, -1, -1)
+                     if rx.search(lines[i]) and not NOISE_RE.search(lines[i])), None)
+
+    strong, rate, server = (find(rx) is not None for rx in (STRONG_RE, RATE_RE, SERVER_RE))
+    at = next((i for i in map(find, (STRONG_RE, RATE_RE, SERVER_RE)) if i is not None), None)
+    # the reset time belongs to the message: same line or the few after it
+    message = "" if at is None else "\n".join(lines[at:at + 4])
+    raw = "" if at is None else lines[at].strip()[:300]
+    secs = parse_reset_seconds(message)
+    low = message.lower()
     scope = "unknown"
     if "week" in low:
         scope = "weekly"
@@ -300,12 +324,6 @@ def classify(text, code=1, timed_out=False):
         scope = "daily"
     elif secs is not None:
         scope = "weekly" if secs >= 3 * 86400 else "daily"
-    raw = ""
-    for line in tail.splitlines():
-        if STRONG_RE.search(line) or RATE_RE.search(line) or SERVER_RE.search(line):
-            raw = line.strip()[:300]
-            break
-    strong, rate, server = STRONG_RE.search(tail), RATE_RE.search(tail), SERVER_RE.search(tail)
     if strong:
         if secs is not None and secs < 300:
             kind = "TRANSIENT"
@@ -542,6 +560,14 @@ def is_plan_pointer(text):
                           r"|\b(?:see|read|refer to|find|available|located|is in|is at|can be found)\b", t, re.S))
 
 
+DRAIN_SECONDS = 5  # how long to wait for remaining output once the agent has been killed
+
+
+def as_text(data):
+    """Partial output attached to TimeoutExpired is bytes even in text mode."""
+    return data.decode("utf-8", "replace") if isinstance(data, bytes) else data or ""
+
+
 def agent_run(cmd, cwd, timeout, stdin=None):
     p, pending = None, None
     killed, cleaning = False, False
@@ -566,7 +592,8 @@ def agent_run(cmd, cwd, timeout, stdin=None):
     handlers = {}
     try:
         for sig in (signal.SIGTERM, signal.SIGHUP):
-            handlers[sig] = signal.signal(sig, interrupted)
+            if signal.getsignal(sig) != signal.SIG_IGN:  # nohup and similar: stay ignored
+                handlers[sig] = signal.signal(sig, interrupted)
         try:
             p = subprocess.Popen(cmd, cwd=cwd, stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
@@ -579,7 +606,12 @@ def agent_run(cmd, cwd, timeout, stdin=None):
             pass
         finally:
             kill_group()
-        out, err = p.communicate()
+        try:
+            out, err = p.communicate(timeout=DRAIN_SECONDS)
+        except subprocess.TimeoutExpired as e:
+            # a descendant that left the process group still holds the pipes: keep what was read
+            out = as_text(e.output)
+            err = as_text(e.stderr) + "\n[b3] a detached process kept the agent output open and may still be running"
         return 124, out, err, True
     finally:
         cleaning = True
@@ -662,7 +694,7 @@ def cmd_run(a):
             runlog_add({"agent": agent, "mode": mode, "effort": effort, "status": "ERROR", "id": run_id}, workdir)
             return EXIT_ERROR
         last = (code, out, err, timed_out)
-        verdict = classify(err + "\n" + out, code, timed_out)
+        verdict = classify(final_lines(err) + "\n" + final_lines(out), code, timed_out)
         if verdict["kind"] != "TRANSIENT" or attempt == 1:
             break
         if check:
@@ -1026,6 +1058,70 @@ def added_lines(cwd):
     return "\n".join(added)
 
 
+GATES_CONFIG = ".3brains.json"
+
+
+def configured_test_cmd(cwd):
+    """(command, directory) from the project's .3brains.json, looked up in cwd then in the repo root."""
+    for d in dict.fromkeys((Path(cwd), repo_root(cwd))):
+        path = d / GATES_CONFIG
+        if not path.exists():
+            continue
+        cfg = json.loads(path.read_text(encoding="utf-8"))
+        cmd = cfg.get("test_cmd") if isinstance(cfg, dict) else None
+        if not isinstance(cmd, str) or not cmd.strip():
+            raise ValueError(f'{path}: expected {{"test_cmd": "<command>"}}')
+        return cmd, str(d)
+    return None
+
+
+def python_test_cmd(p):
+    """(command, reason it is missing) for a Python project; (None, "") when it has no Python tests."""
+    in_dir = [f for f in (p / "tests").rglob("test*.py") if f.is_file()] if (p / "tests").is_dir() else []
+    files = in_dir or [f for f in p.glob("test*.py") if f.is_file()]
+    if not files and not (p / "pytest.ini").exists() and not (p / "pyproject.toml").exists():
+        return None, ""
+    py = shlex.quote(sys.executable)
+    if shutil.which("pytest") or _has_module("pytest"):
+        return f"{py} -m pytest -q", ""
+    text = "\n".join(f.read_text(encoding="utf-8", errors="replace") for f in files)
+    if re.search(r"^\s*(?:import|from)\s+pytest\b", text, re.M):
+        return None, "the tests need pytest, which is not installed"
+    if not re.search(r"^\s*(?:import|from)\s[^\n#]*\bunittest\b", text, re.M):
+        return None, "no unittest tests found and pytest is not installed"
+    start = " -s tests" + (" -t ." if (p / "tests" / "__init__.py").exists() else "") if in_dir else ""
+    return f"{py} -m unittest discover{start}", ""
+
+
+def tests_gate(a, cwd):
+    p = Path(cwd)
+    cmd, where, reason, python = a.test_cmd, cwd, "", False
+    if not cmd:
+        cmd, where = configured_test_cmd(cwd) or (None, cwd)
+    if not cmd:
+        pj = read_json(p / "package.json", {})
+        if (pj.get("scripts") or {}).get("test"):
+            cmd = "npm test --silent"
+        else:
+            cmd, reason = python_test_cmd(p)
+            python = bool(cmd)
+    if not cmd:
+        if (p / "go.mod").exists():
+            cmd = "go test ./..."
+        elif (p / "Cargo.toml").exists():
+            cmd = "cargo test"
+        elif (p / "Makefile").exists() and re.search(r"^test:", (p / "Makefile").read_text(), re.M):
+            cmd = "make test"
+    if not cmd:
+        return {"name": "tests", "status": "skipped", "detail": (reason or "no test command detected")
+                + f"; pass --test-cmd or set test_cmd in {GATES_CONFIG}"}
+    result = run_gate("tests", cmd, where)
+    # pytest and unittest wording for a run that collected nothing (unittest exits 0 before Python 3.12)
+    if python and re.search(r"^(?:no tests ran\b.*|Ran 0 tests in .*|NO TESTS RAN)$", result["detail"], re.M):
+        result = {**result, "status": "skipped", "detail": "the test command found no tests\n" + result["detail"]}
+    return {**result, "command": cmd}
+
+
 def cmd_gates(a):
     cwd = str(Path(a.workdir or os.getcwd()).resolve())
     only = set(a.only.split(",")) if a.only else None
@@ -1035,21 +1131,7 @@ def cmd_gates(a):
         return only is None or n in only
 
     if want("tests"):
-        cmd = a.test_cmd
-        if not cmd:
-            p = Path(cwd)
-            pj = read_json(p / "package.json", {})
-            if (pj.get("scripts") or {}).get("test"):
-                cmd = "npm test --silent"
-            elif (p / "pytest.ini").exists() or (p / "tests").is_dir() or (p / "pyproject.toml").exists():
-                cmd = f"{shlex.quote(sys.executable)} -m pytest -q" if shutil.which("pytest") or _has_module("pytest") else None
-            elif (p / "go.mod").exists():
-                cmd = "go test ./..."
-            elif (p / "Cargo.toml").exists():
-                cmd = "cargo test"
-            elif (p / "Makefile").exists() and re.search(r"^test:", (p / "Makefile").read_text(), re.M):
-                cmd = "make test"
-        results.append(run_gate("tests", cmd, cwd) if cmd else {"name": "tests", "status": "skipped", "detail": "no test command detected"})
+        results.append(tests_gate(a, cwd))
     if want("lint"):
         ran = False
         p = Path(cwd)
@@ -1089,8 +1171,11 @@ def cmd_gates(a):
             results.append({"name": "audit", "status": "skipped",
                             "detail": "dependency audits need network; set B3_ALLOW_NETWORK_AUDIT=1 to enable"})
     failed = [r["name"] for r in results if r["status"] == "fail"]
-    print(json.dumps({"failed": failed, "results": results}, indent=2))
-    return 1 if failed else 0
+    skipped = [r["name"] for r in results if r["status"] == "skipped"]
+    # lint, SAST and audits are optional; a run without tests proves too little to pass
+    status = "FAIL" if failed else "INCOMPLETE" if "tests" in skipped else "PASS"
+    print(json.dumps({"status": status, "failed": failed, "skipped": skipped, "results": results}, indent=2))
+    return {"FAIL": 1, "INCOMPLETE": EXIT_INCOMPLETE, "PASS": EXIT_OK}[status]
 
 
 def _has_module(name):

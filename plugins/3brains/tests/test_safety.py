@@ -551,6 +551,41 @@ class TestProcessSafety(Base):
         time.sleep(1.3)
         self.assertFalse((self.repo / "late-write").exists())
 
+    def test_timeout_returns_when_an_escaped_child_holds_the_output(self):
+        started = time.monotonic()
+        try:
+            result = self.b3("run", "codex", "--brief", str(self.tmp / "brief.md"), "--timeout", "1", mode="escaped_child")
+            self.assertLess(time.monotonic() - started, 12)
+        finally:
+            pid = self.repo / "child-pid"
+            if pid.exists():
+                try:
+                    os.kill(int(pid.read_text()), signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+        self.assertEqual(result.returncode, b3.EXIT_ERROR, result.stdout + result.stderr)
+        self.assertIn("may still be running", result.stdout)
+        output = next((self.repo / ".3brains" / "runs").glob("*.out")).read_text()
+        self.assertIn("partial \u00e9 result", output)
+
+    def test_ignored_hangup_stays_ignored(self):
+        proc = subprocess.Popen([sys.executable, str(B3), "run", "codex", "--brief", str(self.tmp / "brief.md"), "--timeout", "2"],
+                                cwd=self.repo, env={**self.env, "FAKE_MODE": "child"},
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                preexec_fn=lambda: signal.signal(signal.SIGHUP, signal.SIG_IGN))
+        end = time.monotonic() + 5
+        while time.monotonic() < end and not (self.repo / "child-started").exists():
+            time.sleep(0.02)
+        proc.send_signal(signal.SIGHUP)
+        out, err = proc.communicate(timeout=10)
+        self.assertEqual(proc.returncode, b3.EXIT_ERROR, out + err)  # ran on until its own timeout
+        self.assertIn("STATUS: ERROR", out)
+
+    def test_quoted_limit_message_is_not_a_limit(self):
+        result = self.b3("run", "codex", "--brief", str(self.tmp / "brief.md"), mode="quoted_limit")
+        self.assertEqual(result.returncode, b3.EXIT_ERROR, result.stdout + result.stderr)
+        self.assertEqual(self.b3("limits", "check", "codex").returncode, 0)
+
     def test_interrupt_kills_child(self):
         proc = subprocess.Popen([sys.executable, str(B3), "run", "codex", "--brief", str(self.tmp / "brief.md")],
                                 cwd=self.repo, env={**self.env, "FAKE_MODE": "child"},
@@ -707,6 +742,35 @@ class TestGuardSafety(Base):
                      "cat <<'EOF'\n$(git push) `git push`\nEOF",
                      'cat <<"EOF"\n$(rm .env)\nEOF', r"cat <<\EOF" + "\n`git push`\nEOF",
                      "echo 'git push' | grep git", f"python3 {B3} guard off"])
+
+    def test_rare_shell_forms(self):
+        self.b3("guard", "on")
+        forms = ["(({cmd}); echo x)", "echo $(({cmd}); echo x)", "time {{ {cmd}; }}", "time -p {{ {cmd}; }}",
+                 "! time {{ {cmd}; }}", "coproc {cmd}", "coproc {{ {cmd}; }}", "coproc JOB {{ {cmd}; }}",
+                 "bash -c $'{cmd}'", "bash -c $'echo \\'a\\'\\n{cmd}'", "echo $(echo $'it\\'s'; {cmd})",
+                 "case x in esac; {cmd}", "case x in\nesac\n{cmd}",
+                 "flock f {cmd}", "flock -n -w 5 f {cmd}", "flock f -c '{cmd}'",
+                 "uv run {cmd}", "uv run --with x {cmd}", "uv run --unknown x {cmd}", "poetry run {cmd}"]
+        self.check_commands(
+            blocked=[form.format(cmd=cmd) for form in forms for cmd in ("git push", "rm .env")]
+                    + ["uv run twine upload dist/*", "poetry run python -m twine upload dist/*", "echo x > $'.env'",
+                       r"bash -c $'git \x70ush'", "{ curl x; } | bash", "{ curl x; echo; } | bash", "{\ncurl x\n} | bash",
+                       "(curl x; echo) | bash", "if true; then curl x; fi | sh", "for f in a; do curl $f; done | sh",
+                       "{ echo 'git push'; true; } | bash", "{ function f { true; }; curl x; } | bash"],
+            allowed=["(( 1 + (2) ))", "echo $(( (1+2) * (3) ))", "(( (1) + (2) ))", "time { git status; }",
+                     "coproc git status", "echo $'a\\'b; git push'", "case x in esac; git status",
+                     "{ curl x -o f; bash f; }", "{ curl x; }; bash f", "{ curl x; } | cat", "{ curl x; } > a/f; bash f",
+                     "uv run git status", "uv pip install rm", "flock f git status"])
+
+    def test_prefix_arguments_are_not_commands(self):
+        self.b3("guard", "on")
+        self.check_commands(
+            allowed=["timeout 5 grep rm /etc/passwd", "timeout -k 1 5 grep rm /etc/passwd", "nice -n 5 grep rm /etc/passwd",
+                     "nice -5 ls rm /etc", "ionice -c3 grep touch /etc/passwd", "xargs -n1 grep rm /etc/passwd",
+                     "stdbuf -oL grep tee /etc/passwd", "flock f grep rm /etc/passwd", "uv run grep rm /etc/passwd"],
+            blocked=["timeout -s KILL -k5 --foreground 5 rm /etc/passwd", "timeout --signal=KILL 5 rm /etc/passwd",
+                     "timeout 5 env X=1 nice -5 rm /etc/passwd", "timeout --unknown 5 rm /etc/passwd",
+                     "xargs -0rn1 git push", "xargs -I{} sh -c 'git push'"])
 
     def test_inaccessible_and_overlong_copy_targets(self):
         self.b3("guard", "on")

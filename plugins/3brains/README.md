@@ -33,7 +33,7 @@ The orchestration rules are in [protocol.md](skills/3brains/references/protocol.
 1. **Baseline.** Claude runs `doctor`. If agy is needed, `setup-agy --if-needed` merges the base allow rules into its settings, backs up an existing file when changed, and probes headless access. A failed preflight stops the run. An inconclusive probe is reported and will be retried on the next setup. Claude then reads project instructions, git status and cached limits.
 2. **Plan.** Claude writes the objective and file scope to `.3brains/briefs/` and asks agy for a plan. Claude checks and refines the reply. Lite mode can use a local plan or skip this phase.
 3. **Implement.** Claude enables the guard and delegates to Codex or Claude. Independent slices use detached worktrees recorded in `.3brains/worktrees.json`. The orchestrator collects binary patches, checks their scopes and overlaps, applies them together, and cleans the tracked worktrees. Conflicts or uncollected edits stop cleanup.
-4. **Gates and review.** Claude runs the tests, lint and security gates on the merged result, then gives the diffs and gate results to an independent reviewer. Lite mode scales review to task size. Failed gates and blocking findings go back to the implementer.
+4. **Gates and review.** Claude runs the tests, lint and security gates on the merged result (see [Gates](#gates)), then gives the diffs and gate results to an independent reviewer. Lite mode scales review to task size. Failed gates and blocking findings go back to the implementer. An `INCOMPLETE` result (no tests ran) is resolved or reported, never treated as a pass.
 5. **Remediate and validate.** The implementer fixes the findings within the cycle limit. Claude reruns the gates and verifies the acceptance criteria. Unresolved blocking findings are reported. The guard is turned off on every exit path.
 6. **Report.** Claude reports agent contributions, validation results, skipped gates, remaining risks and the run log. Usage-limit failover is announced and logged. The remaining work can be handed to a substitute with the existing changes intact.
 
@@ -66,7 +66,7 @@ agy timeouts for low, medium and high effort are 180, 420 and 900 seconds. Effor
 
 ## Run results and retries
 
-Both agents run in their own process session. The wrapper kills the process group and reaps the agent on every exit path, including successful runs, timeouts, keyboard interrupts, SIGTERM and SIGHUP. SIGTERM and SIGHUP exit with 128 plus the signal number. Invalid UTF-8 in agent output is replaced so result checks and logs can continue. `--timeout` overrides the default for each attempt, and `B3_TIMEOUT_SCALE` scales the defaults. A transient failure is retried once after 30 seconds (`B3_RETRY_DELAY`), except when a writing agent has changed files or its changes cannot be checked. Repeated rate limiting is recorded as a usage limit. The caller handles other retries according to the protocol.
+Both agents run in their own process session. The wrapper kills the process group and reaps the agent on every exit path, including successful runs, timeouts, keyboard interrupts, SIGTERM and SIGHUP. SIGTERM and SIGHUP exit with 128 plus the signal number. A process that left the group cannot be killed this way: after a timeout, `b3` waits at most 5 seconds for its output, returns what was read and warns that it may still be running. A signal that was already ignored, such as SIGHUP under `nohup`, stays ignored. Invalid UTF-8 in agent output is replaced so result checks and logs can continue. `--timeout` overrides the default for each attempt, and `B3_TIMEOUT_SCALE` scales the defaults. A transient failure is retried once after 30 seconds (`B3_RETRY_DELAY`), except when a writing agent has changed files or its changes cannot be checked. Repeated rate limiting is recorded as a usage limit. Limits are recognised from provider wording in the last 20 lines of each output stream; test failures, tracebacks and source lines that mention a limit are ignored. The caller handles other retries according to the protocol.
 
 | Status | Exit | Meaning |
 |---|---:|---|
@@ -82,6 +82,24 @@ Both agents run in their own process session. The wrapper kills the process grou
 | PERMISSION_DENIED | 15 | Headless permission denial with no reply. Fix the permissions before retrying. |
 
 For a failed writing run, inspect `CHANGED_FILES` or `PARTIAL_STATE`, `SCOPE_VIOLATION`, `HEAD_MOVED` and `SCOPE_CHECK` before resuming. A repeated empty or incomplete plan requires the protocol's planner fallback. Agent output is untrusted data.
+
+## Gates
+
+`b3 gates` prints JSON with `status`, `failed`, `skipped` and the individual `results`.
+
+| Status | Exit | Meaning |
+|---|---:|---|
+| PASS | 0 | Nothing failed and the tests ran, or tests were left out with `--only`. |
+| FAIL | 1 | At least one gate failed. |
+| INCOMPLETE | 16 | Nothing failed, but no tests ran. |
+
+Skipped lint, SAST and audit gates are listed but do not make the result incomplete. The test command is the first match of: `--test-cmd`, `test_cmd` in `.3brains.json`, `npm test`, pytest or `unittest`, `go test`, `cargo test`, `make test`. To set it for a project, commit `.3brains.json` in the repository root (a file in the `gates` working directory takes precedence):
+
+```json
+{"test_cmd": "cd backend && python3 -m unittest discover -s tests"}
+```
+
+The command runs in a shell from the directory that holds the file, with the same trust as an `npm test` script: check it before running gates on code you do not trust. An invalid file is an error (exit 12).
 
 ## Safe to re-run
 

@@ -1,5 +1,6 @@
 import json, os, shutil, subprocess, sys, tempfile, unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 B3 = ROOT / "scripts" / "b3.py"
@@ -57,6 +58,36 @@ class TestClassify(unittest.TestCase):
         self.assertEqual(c("usage limit reached. resets in 30 seconds")["kind"], "TRANSIENT")
         self.assertEqual(c("fatal: unknown option")["kind"], "ERROR")
         self.assertEqual(c("error at line 502 of parser.c")["kind"], "ERROR")
+
+    def test_real_limit_messages(self):
+        # wording found in codex-cli 0.174.0 and agy 1.6.2, plus common provider error codes
+        for text in ("You've hit your usage limit.", "ERROR: You've reached your usage limit. Try again later.",
+                     "You have reached your workspace credit limit", "You are out of credits.",
+                     "Quota exceeded. Check your plan and billing details.", "You have reached your quota limit.",
+                     "Individual quota reached.", "You have exhausted your capacity on this model.",
+                     "5-hour limit reached", "daily message limit reached",
+                     '{"error":{"type":"usage_limit_reached"}}', '{"code":"insufficient_quota"}'):
+            with self.subTest(text=text):
+                self.assertEqual(b3.classify(text)["kind"], "LIMIT")
+        for text in ("HTTP 429 rate limit", "rate_limit_exceeded", "RESOURCE_EXHAUSTED"):
+            with self.subTest(text=text):
+                self.assertEqual(b3.classify(text)["kind"], "TRANSIENT")
+
+    def test_ordinary_errors_are_not_limits(self):
+        for text in ("AssertionError: token limit", "ValueError: maximum token limit exceeded",
+                     "error: input exceeds the token limit", "You have exceeded your token limit for this context",
+                     "recursion limit reached", "file size limit exceeded", "message limit = 5",
+                     "tests/test_api.py:12: usage limit reached", "FAILED test_quota - quota exceeded",
+                     "E   assert 'usage limit reached' in out", '+    print("usage limit reached")',
+                     "expected 'rate limit' in reply", "src/rate_limiter.py failed to compile"):
+            with self.subTest(text=text):
+                r = b3.classify(text)
+                self.assertEqual((r["kind"], r["rate_limited"]), ("ERROR", False))
+
+    def test_reset_time_comes_from_the_limit_message(self):
+        r = b3.classify("will retry in 10 seconds\nweek 3 report\nYou've hit your usage limit.\nResets in 3 hours.")
+        self.assertEqual((r["kind"], r["scope"], r["reset_seconds"]), ("LIMIT", "daily", 3 * 3600))
+        self.assertEqual(r["raw"], "You've hit your usage limit.")
 
     def test_secret_scan(self):
         self.assertIn("aws-access-key", b3.detect_leaks("key=AKIAABCDEFGHIJKLMNOP"))
@@ -407,6 +438,64 @@ class TestGatesDoctor(Base):
         self.assertEqual(r.returncode, 0)
         r = self.b3("gates", "--only", "tests", "--test-cmd", "false")
         self.assertEqual(r.returncode, 1)
+
+    def gate(self, *args, code, cwd=None):
+        r = self.b3("gates", "--only", "tests", *args, cwd=cwd)
+        self.assertEqual(r.returncode, code, r.stdout + r.stderr)
+        return json.loads(r.stdout)
+
+    def write_test(self, body, rel="tests/test_x.py"):
+        path = self.repo / rel
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(body)
+
+    UNITTEST = "import unittest\nclass T(unittest.TestCase):\n    def test_a(self):\n        self.assertTrue({})\n"
+
+    def test_no_tests_is_incomplete_not_a_pass(self):
+        out = self.gate(code=b3.EXIT_INCOMPLETE)
+        self.assertEqual((out["status"], out["failed"], out["skipped"]), ("INCOMPLETE", [], ["tests"]))
+        self.assertIn(".3brains.json", out["results"][0]["detail"])
+        self.write_test("import unittest\n")  # a test file without tests
+        self.assertEqual(self.gate(code=b3.EXIT_INCOMPLETE)["status"], "INCOMPLETE")
+
+    def test_a_failed_gate_wins_over_missing_tests(self):
+        (self.repo / "a" / "leak.py").write_text('API_KEY = "AKIA' + 'ABCDEFGHIJKLMNOP"\n')
+        r = self.b3("gates", "--only", "tests,secrets")
+        self.assertEqual((r.returncode, json.loads(r.stdout)["status"]), (1, "FAIL"))
+
+    def test_unittest_suites_are_detected(self):
+        for rel in ("tests/test_x.py", "test_x.py"):
+            with self.subTest(rel=rel):
+                self.write_test(self.UNITTEST.format(True), rel)
+                self.assertEqual(self.gate(code=0)["status"], "PASS")
+                self.write_test(self.UNITTEST.format(False), rel)
+                self.assertEqual(self.gate(code=1)["failed"], ["tests"])
+                (self.repo / rel).unlink()
+
+    def test_python_command_without_pytest(self):
+        with mock.patch.object(b3.shutil, "which", return_value=None), mock.patch.object(b3, "_has_module", return_value=False):
+            self.assertEqual(b3.python_test_cmd(self.repo), (None, ""))
+            self.write_test(self.UNITTEST.format(True))
+            self.assertTrue(b3.python_test_cmd(self.repo)[0].endswith("-m unittest discover -s tests"))
+            self.write_test("", "tests/__init__.py")
+            self.assertTrue(b3.python_test_cmd(self.repo)[0].endswith("-s tests -t ."))
+            self.write_test("import pytest\nimport unittest\n")
+            cmd, reason = b3.python_test_cmd(self.repo)
+            self.assertIsNone(cmd)
+            self.assertIn("pytest", reason)
+
+    def test_project_test_command(self):
+        config = self.repo / ".3brains.json"
+        config.write_text(json.dumps({"test_cmd": "test -f a/x.txt"}))
+        self.assertEqual(self.gate(code=0)["results"][0]["command"], "test -f a/x.txt")
+        self.gate(code=0, cwd=self.repo / "b")  # found in, and run from, the repo root
+        self.gate("--test-cmd", "false", code=1)
+        for bad in ("{broken", "[]", "{}", '{"test_cmd": ""}', '{"test_cmd": 1}'):
+            with self.subTest(bad=bad):
+                config.write_text(bad)
+                r = self.b3("gates", "--only", "tests")
+                self.assertEqual(r.returncode, b3.EXIT_ERROR, r.stdout)
+                self.assertNotIn("Traceback", r.stderr)
 
     def test_doctor_runs(self):
         r = self.b3("doctor")

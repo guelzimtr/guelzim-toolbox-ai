@@ -34,7 +34,10 @@ REDIRECTS = {">", ">>", ">|", "<>", "&>", "&>>", ">&", "<", "<&", "<<", "<<-", "
 MAX_DEPTH = 8
 ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 OPERATORS = re.compile(r"<<<|<<-|<<|&>>|&>|>>|>\||>&|<&|<>|&&|\|\||\|&|;;&|;;|;&|[();&|<>\n]")
-RESERVED = {"if", "then", "elif", "else", "fi", "while", "until", "do", "done", "!", "{", "}"}
+RESERVED = {"if", "then", "elif", "else", "fi", "while", "until", "do", "done", "!", "{", "}", "coproc"}
+BLOCKS = {"{": "}", "do": "done", "if": "fi"}
+ANSI_ESCAPE = re.compile(r"\\(?:x([0-9A-Fa-f]{1,2})|u([0-9A-Fa-f]{1,4})|U([0-9A-Fa-f]{1,8})|([0-7]{1,3})|c(.)|(.))", re.S)
+ANSI_CHARS = {"n": "\n", "t": "\t", "r": "\r", "a": "\a", "b": "\b", "f": "\f", "v": "\v", "e": "\x1b", "E": "\x1b"}
 
 
 class ParseError(ValueError):
@@ -122,6 +125,33 @@ def check_path(raw, cwd, cfg, bash=False):
     return None
 
 
+def ansi_end(text, start):
+    """Index of the quote closing a $'...' string whose content begins at start."""
+    while start < len(text) and text[start] != "'":
+        start += 2 if text[start] == "\\" else 1
+    if start >= len(text):
+        raise ParseError("unterminated quote")
+    return start
+
+
+def ansi_decode(text):
+    def char(m):
+        code = next((int(v, base) for v, base in zip(m.group(1, 2, 3, 4), (16, 16, 16, 8)) if v), None)
+        if code is not None:
+            return chr(code) if code <= 0x10FFFF else ""
+        if m.group(5):
+            return chr(ord(m.group(5)) & 0x1F)
+        ch = m.group(6)
+        return ANSI_CHARS.get(ch, ch if ch in "\\'\"?" else "\\" + ch)
+    return ANSI_ESCAPE.sub(char, text)
+
+
+def arithmetic_end(text, start):
+    """End of an arithmetic (( ... )) opening at start, or None when it is two nested subshells."""
+    end = substitution_end(text, start + 1)
+    return end if substitution_end(text, start + 2) == end - 1 else None
+
+
 def substitution_end(text, start):
     """Find the end of a $(...) expression, respecting nested quotes and parentheses."""
     depth, quote, i = 1, None, start
@@ -133,6 +163,8 @@ def substitution_end(text, start):
         if quote:
             if ch == quote:
                 quote = None
+        elif text.startswith("$'", i):
+            i = ansi_end(text, i + 2)
         elif ch in "'\"":
             quote = ch
         elif ch == "(":
@@ -161,8 +193,8 @@ def embedded_scripts(text):
         if text[i] == "\\":
             i += 2
             continue
-        if text.startswith("$((", i):
-            end = substitution_end(text, i + 2)
+        if text.startswith("$((", i) and arithmetic_end(text, i + 1):
+            end = arithmetic_end(text, i + 1)
             yield from embedded_scripts(text[i + 3:end - 1])
             i = end
         elif text.startswith("$(", i):
@@ -209,16 +241,21 @@ def lex_line(text, start):
                 literal(value, quoted=True)
             i += 2
             continue
-        if ch in "'\"" and (not quote or quote == ch):
+        if not quote and text.startswith("$'", i):
+            end = ansi_end(text, i + 2)
+            literal(ansi_decode(text[i + 2:end]), quoted=True)
+            i = end
+        elif ch in "'\"" and (not quote or quote == ch):
             if quote:
                 quote = None
             else:
                 quote = ch
                 literal("", quoted=True)  # preserve empty quoted arguments
-        elif quote != "'" and (text.startswith("$((", i) or (not quote and not conditional
-                and text.startswith("((", i) and command_position(("for", "time", "-p")))):
+        elif quote != "'" and ((text.startswith("$((", i) and arithmetic_end(text, i + 1))
+                               or (not quote and not conditional and text.startswith("((", i)
+                                   and command_position(("for", "time", "-p")) and arithmetic_end(text, i))):
             offset = 3 if text.startswith("$((", i) else 2
-            end = substitution_end(text, i + offset - 1)
+            end = arithmetic_end(text, i + offset - 2)
             key = literal(text[i:end + 1], quoted=bool(quote))
             nested.extend((key, script) for script in embedded_scripts(text[i + offset:end - 1]))
             i = end
@@ -331,11 +368,63 @@ WRAPPER_VALUES = {
              "-C", "--close-from", "-R", "--chroot", "-T", "--command-timeout"},
     "command": set(), "exec": {"-a"}, "nohup": set(), "time": {"-o", "--output", "-f", "--format"},
 }
-PREFIXES = {"timeout", "nice", "ionice", "xargs", "setsid", "stdbuf"}
-GUARDED = (SHELLS | PREFIXES | set(WRAPPER_VALUES) |
+# Prefix commands: (options taking a value, other options, arguments before the command)
+PREFIXES = {
+    "timeout": ({"-s", "--signal", "-k", "--kill-after"}, {"-v", "--verbose", "-f", "-p", "--foreground", "--preserve-status"}, 1),
+    "nice": ({"-n", "--adjustment"}, set(), 0),
+    "ionice": ({"-c", "--class", "-n", "--classdata"}, {"-t", "--ignore"}, 0),
+    "xargs": ({"-a", "--arg-file", "-d", "--delimiter", "-E", "-I", "-L", "-n", "--max-args", "-P", "--max-procs",
+               "-s", "--max-chars", "--process-slot-var"},
+              {"-0", "--null", "-r", "--no-run-if-empty", "-t", "--verbose", "-p", "--interactive", "-x", "--exit", "-o", "--open-tty"}, 0),
+    "setsid": (set(), {"-c", "--ctty", "-f", "--fork", "-w", "--wait"}, 0),
+    "stdbuf": ({"-i", "--input", "-o", "--output", "-e", "--error"}, set(), 0),
+    "flock": ({"-w", "--wait", "--timeout", "-E", "--conflict-exit-code"},
+              {"-s", "--shared", "-x", "-e", "--exclusive", "-u", "--unlock", "-n", "--nb", "--nonblock",
+               "-o", "--close", "-F", "--no-fork", "--verbose"}, 1),
+    "uv": ({"--with", "-p", "--python", "--extra", "--group", "--env-file", "--project", "--directory", "--package"},
+           {"-q", "--quiet", "-v", "--verbose", "--no-sync", "--frozen", "--locked", "--isolated", "--no-project", "--offline"}, 0),
+    "poetry": ({"-C", "--directory", "-P", "--project"},
+               {"-q", "--quiet", "-v", "--verbose", "-n", "--no-interaction"}, 0),
+}
+RUNNERS = {"uv", "poetry"}  # these start a command only through their "run" subcommand
+GUARDED = (SHELLS | set(PREFIXES) | set(WRAPPER_VALUES) |
            {"git", "gh", "kubectl", "helm", "terraform", "docker", "npm", "twine", "cargo",
             "ansible-playbook", "systemctl", "curl", "wget", "eval", "find", "echo", "printf", "cd",
             "tee", "cp", "mv", "ln", "install", "rm", "unlink", "truncate", "touch", "dd", "sed"})
+
+
+def prefix_options(args, valued, flags):
+    """Skip known options. Return (remaining args, whether every option was known)."""
+    while args and args[0].startswith("-") and args[0] != "-":
+        opt = args[0]
+        if opt == "--":
+            return args[1:], True
+        if opt in valued:
+            args = args[2:]
+        elif (opt in flags or opt.split("=", 1)[0] in valued or re.fullmatch(r"-\d+", opt)
+              or (not opt.startswith("--") and opt[:2] in valued)):
+            args = args[1:]
+        else:
+            return args, False
+    return args, True
+
+
+def prefixed_command(name, args):
+    """The command a prefix such as timeout starts. Unknown options fall back to a search for a guarded name."""
+    valued, flags, count = PREFIXES[name]
+    rest, known = prefix_options(args, valued, flags)
+    if known and name in RUNNERS:
+        if rest[:1] != ["run"]:
+            return []
+        rest, known = prefix_options(rest[1:], valued, flags)
+    if known:
+        rest = rest[count:]
+        if name == "flock" and len(rest) > 1 and rest[0] in ("-c", "--command"):
+            return ["sh", "-c", rest[1]]
+        return rest
+    return next((args[i:] for i, arg in enumerate(args)
+                 if os.path.basename(arg) in GUARDED
+                 or re.fullmatch(r"python(?:3(?:\.\d+)?)?", os.path.basename(arg))), [])
 
 
 def strip_wrappers(words, cwd):
@@ -347,9 +436,7 @@ def strip_wrappers(words, cwd):
             continue
         name = os.path.basename(args[0])
         if name in PREFIXES:
-            args = next((args[i:] for i in range(1, len(args))
-                         if os.path.basename(args[i]) in GUARDED
-                         or re.fullmatch(r"python(?:3(?:\.\d+)?)?", os.path.basename(args[i]))), [])
+            args = prefixed_command(name, args[1:])
             continue
         if name not in WRAPPER_VALUES:
             break
@@ -596,7 +683,20 @@ def piped_text(name, args):
 
 
 def parse_shell(cmd, cwd, cfg, depth):
-    i, case_patterns, groups, array = 0, [], [], False
+    i, case_patterns, array = 0, [], False
+    # Open groups as [closing word, cwd to restore, commands seen inside]: a group's output can feed a shell.
+    groups = []
+
+    def close(word, pipeline):
+        """Close the innermost group ended by word; its commands join the pipeline. Return its cwd or None."""
+        if not any(g[0] == word for g in groups):
+            return None
+        while True:
+            closer, saved, seen = groups.pop()
+            pipeline[:0] = seen
+            if closer == word:
+                return saved
+
     while i < len(cmd):
         tokens, i = lex_line(cmd, i)
         while i < len(cmd) and tokens and tokens[-1][1] and tokens[-1][0] in ("|", "|&", "&&", "||"):
@@ -615,14 +715,30 @@ def parse_shell(cmd, cwd, cfg, depth):
                     array = False
                 continue
             # Reserved words only have meaning at the start of a command.
-            while part and not part[0][1] and not part[0][3] and part[0][0] in RESERVED:
+            while part and not part[0][1] and not part[0][3]:
+                word = part[0][0]
+                if word == "time":  # the keyword form; time as a wrapper is handled with the others
+                    skip = 2 if len(part) > 1 and part[1][0] == "-p" else 1
+                    if len(part) == skip or part[skip][1] or part[skip][3] or part[skip][0] not in RESERVED:
+                        break
+                    part = part[skip:]
+                    continue
+                if word not in RESERVED:
+                    break
                 part = part[1:]
+                if word == "coproc" and len(part) > 1 and part[1][0] in BLOCKS:
+                    part = part[1:]  # coprocess name
+                if word in BLOCKS:
+                    groups.append((BLOCKS[word], None, []))
+                elif word in BLOCKS.values():
+                    close(word, pipeline)
             first = part[0][0] if part and not part[0][1] and not part[0][3] else ""
             if first == "esac" and case_patterns:
                 case_patterns.pop()
                 part = part[1:]
             elif first == "case":
-                case_patterns.append(True)
+                if not (len(part) > 3 and part[3][0] == "esac" and not part[3][3]):
+                    case_patterns.append(True)
                 part = []
             if case_patterns and case_patterns[-1]:
                 if separator == ")":
@@ -634,6 +750,7 @@ def parse_shell(cmd, cwd, cfg, depth):
                 part = part[2:]
                 if part and part[0][0] == "{" and not part[0][3]:
                     part = part[1:]
+                    groups.append(("}", None, []))
             if separator == "(":
                 if part and not part[-1][1] and part[-1][0].endswith("=") and ASSIGNMENT.match(part[-1][0]):
                     array = True
@@ -641,7 +758,7 @@ def parse_shell(cmd, cwd, cfg, depth):
                 elif len(part) == 1 and not part[0][1] and parts[index + 1] == ([], ")"):
                     part = []  # function name, not an invocation
                 if not array:
-                    groups.append(cwd)
+                    groups.append((")", cwd, []))
             words, targets, docs, here_strings = redirects(part)
             words, command_cwd = strip_wrappers(words, cwd)
             name = os.path.basename(words[0]) if words else ""
@@ -662,6 +779,8 @@ def parse_shell(cmd, cwd, cfg, depth):
                     if denied:
                         return denied
             if separator not in ("|", "|&", "(", ")"):
+                if groups:
+                    groups[-1][2].extend(pipeline)
                 pipeline = []
             denied = inspect_words(words, command_cwd, cfg, depth)
             if denied:
@@ -674,8 +793,9 @@ def parse_shell(cmd, cwd, cfg, depth):
                 pos = operands(args)
                 if pos and not any(ch in pos[0] for ch in "$`"):
                     cwd = os.path.abspath(os.path.join(command_cwd, os.path.expanduser(pos[0])))
-            if separator == ")" and groups:
-                cwd = groups.pop()
+            if separator == ")":
+                saved = close(")", pipeline)
+                cwd = cwd if saved is None else saved
             if separator in (";;", ";&", ";;&") and case_patterns:
                 case_patterns[-1] = True
         for delimiter, tabs, quoted, pipe, doc_cwd in heredocs:

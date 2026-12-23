@@ -163,6 +163,8 @@ def substitution_end(text, start):
         if quote:
             if ch == quote:
                 quote = None
+        elif text.startswith("$$", i):
+            i += 1  # the process id; its second $ starts nothing
         elif text.startswith("$'", i):
             i = ansi_end(text, i + 2)
         elif ch in "'\"":
@@ -241,7 +243,12 @@ def lex_line(text, start):
                 literal(value, quoted=True)
             i += 2
             continue
-        if not quote and text.startswith("$'", i):
+        if not quote and text.startswith("$$", i):
+            literal("$$")  # the process id; its second $ starts nothing
+            i += 1
+        elif not quote and text.startswith('$"', i):
+            pass  # a translated string: same as "..."
+        elif not quote and text.startswith("$'", i):
             end = ansi_end(text, i + 2)
             literal(ansi_decode(text[i + 2:end]), quoted=True)
             i = end
@@ -366,7 +373,7 @@ WRAPPER_VALUES = {
     "env": {"-u", "--unset", "-C", "--chdir"},
     "sudo": {"-u", "--user", "-g", "--group", "-h", "--host", "-p", "--prompt", "-D", "--chdir",
              "-C", "--close-from", "-R", "--chroot", "-T", "--command-timeout"},
-    "command": set(), "exec": {"-a"}, "nohup": set(), "time": {"-o", "--output", "-f", "--format"},
+    "doas": {"-u", "-C"}, "command": set(), "exec": {"-a"}, "nohup": set(), "time": {"-o", "--output", "-f", "--format"},
 }
 # Prefix commands: (options taking a value, other options, arguments before the command)
 PREFIXES = {
@@ -381,11 +388,20 @@ PREFIXES = {
     "flock": ({"-w", "--wait", "--timeout", "-E", "--conflict-exit-code"},
               {"-s", "--shared", "-x", "-e", "--exclusive", "-u", "--unlock", "-n", "--nb", "--nonblock",
                "-o", "--close", "-F", "--no-fork", "--verbose"}, 1),
+    "taskset": (set(), {"-a", "--all-tasks", "-c", "--cpu-list"}, 1),
+    "chrt": ({"-T", "--sched-runtime", "-P", "--sched-period", "-D", "--sched-deadline"},
+             {"-b", "--batch", "-d", "--deadline", "-f", "--fifo", "-i", "--idle", "-o", "--other", "-r", "--rr",
+              "-R", "--reset-on-fork", "-a", "--all-tasks", "-v", "--verbose"}, 1),
+    "busybox": (set(), set(), 0),
     "uv": ({"--with", "-p", "--python", "--extra", "--group", "--env-file", "--project", "--directory", "--package"},
            {"-q", "--quiet", "-v", "--verbose", "--no-sync", "--frozen", "--locked", "--isolated", "--no-project", "--offline"}, 0),
     "poetry": ({"-C", "--directory", "-P", "--project"},
                {"-q", "--quiet", "-v", "--verbose", "-n", "--no-interaction"}, 0),
 }
+# After a prefix, the arguments of these are data. Any other unknown command could be a launcher.
+READERS = {"grep", "egrep", "fgrep", "rg", "ls", "cat", "head", "tail", "wc", "sort", "uniq", "cut", "tr", "nl", "diff", "cmp",
+           "stat", "file", "du", "df", "jq", "test", "[", "true", "false", "sleep", "basename", "dirname", "realpath", "readlink",
+           "which", "strings", "md5sum", "sha256sum"}
 RUNNERS = {"uv", "poetry"}  # these start a command only through their "run" subcommand
 GUARDED = (SHELLS | set(PREFIXES) | set(WRAPPER_VALUES) |
            {"git", "gh", "kubectl", "helm", "terraform", "docker", "npm", "twine", "cargo",
@@ -401,30 +417,51 @@ def prefix_options(args, valued, flags):
             return args[1:], True
         if opt in valued:
             args = args[2:]
-        elif (opt in flags or opt.split("=", 1)[0] in valued or re.fullmatch(r"-\d+", opt)
-              or (not opt.startswith("--") and opt[:2] in valued)):
+        elif opt in flags or opt.split("=", 1)[0] in valued or re.fullmatch(r"-\d+", opt):
             args = args[1:]
-        else:
+        elif opt.startswith("--"):
             return args, False
+        else:  # combined short options, the last of which may take a value
+            for i, ch in enumerate(opt[1:], 2):
+                if "-" + ch in valued:
+                    args = args[1 if opt[i:] else 2:]
+                    break
+                if "-" + ch not in flags:
+                    return args, False
+            else:
+                args = args[1:]
     return args, True
 
 
+def guarded_name(word):
+    name = os.path.basename(word)
+    return name in GUARDED or bool(re.fullmatch(r"python(?:3(?:\.\d+)?)?", name))
+
+
 def prefixed_command(name, args):
-    """The command a prefix such as timeout starts. Unknown options fall back to a search for a guarded name."""
+    """The command a prefix such as timeout starts.
+
+    The word at the command position counts only when it is a known command. Otherwise (unknown option,
+    unexpanded variable, another launcher) search for a guarded name anywhere in the arguments.
+    """
     valued, flags, count = PREFIXES[name]
     rest, known = prefix_options(args, valued, flags)
     if known and name in RUNNERS:
-        if rest[:1] != ["run"]:
+        if rest and rest[0] != "run" and not any(ch in rest[0] for ch in "$`"):
             return []
         rest, known = prefix_options(rest[1:], valued, flags)
     if known:
         rest = rest[count:]
         if name == "flock" and len(rest) > 1 and rest[0] in ("-c", "--command"):
             return ["sh", "-c", rest[1]]
-        return rest
-    return next((args[i:] for i, arg in enumerate(args)
-                 if os.path.basename(arg) in GUARDED
-                 or re.fullmatch(r"python(?:3(?:\.\d+)?)?", os.path.basename(arg))), [])
+        if rest and (guarded_name(rest[0]) or os.path.basename(rest[0]) in READERS):
+            return rest
+    for i, arg in enumerate(args):
+        if guarded_name(arg):
+            return args[i:]
+        if name == "flock" and arg in ("-c", "--command") and i + 1 < len(args):
+            return ["sh", "-c", args[i + 1]]
+    return []
 
 
 def strip_wrappers(words, cwd):

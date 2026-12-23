@@ -39,11 +39,16 @@ if mode == "detached_output_child":
     while not pathlib.Path("child-started").exists() and time.monotonic() < end:
         time.sleep(0.01)
     print("done"); sys.exit(0)
-if mode == "escaped_child":
+if mode.startswith("escaped_"):
     # leaves the process group but keeps stdout and stderr open
     child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(20)"], start_new_session=True)
-    print("partial \u00e9 result", flush=True)
+    if mode != "escaped_empty":
+        print("partial \u00e9 result", flush=True)
     pathlib.Path("child-pid.tmp").write_text(str(child.pid)); os.replace("child-pid.tmp", "child-pid")
+    if mode in ("escaped_after_done", "escaped_empty"):
+        sys.exit(0)
+    if mode == "escaped_transient":
+        print("HTTP 429 Too Many Requests", file=sys.stderr); sys.exit(1)
     time.sleep(20); sys.exit(0)
 if mode == "quoted_limit":
     # a transcript that quotes limit messages, then an unrelated failure at the end

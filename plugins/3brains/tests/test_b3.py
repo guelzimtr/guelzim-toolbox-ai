@@ -66,10 +66,12 @@ class TestClassify(unittest.TestCase):
                      "Quota exceeded. Check your plan and billing details.", "You have reached your quota limit.",
                      "Individual quota reached.", "You have exhausted your capacity on this model.",
                      "5-hour limit reached", "daily message limit reached",
+                     "You hit your spend cap set in your workspace. Increase your spend cap to continue.",
+                     "You've reached your usage limits", "usage limits reached",
                      '{"error":{"type":"usage_limit_reached"}}', '{"code":"insufficient_quota"}'):
             with self.subTest(text=text):
                 self.assertEqual(b3.classify(text)["kind"], "LIMIT")
-        for text in ("HTTP 429 rate limit", "rate_limit_exceeded", "RESOURCE_EXHAUSTED"):
+        for text in ("HTTP 429 rate limit", "rate_limit_exceeded", "RESOURCE_EXHAUSTED", "rateLimitExceeded", "RateLimitError: slow down"):
             with self.subTest(text=text):
                 self.assertEqual(b3.classify(text)["kind"], "TRANSIENT")
 
@@ -79,7 +81,9 @@ class TestClassify(unittest.TestCase):
                      "recursion limit reached", "file size limit exceeded", "message limit = 5",
                      "tests/test_api.py:12: usage limit reached", "FAILED test_quota - quota exceeded",
                      "E   assert 'usage limit reached' in out", '+    print("usage limit reached")',
-                     "expected 'rate limit' in reply", "src/rate_limiter.py failed to compile"):
+                     "expected 'rate limit' in reply", "src/rate_limiter.py failed to compile",
+                     "OSError: [Errno 122] Disk quota exceeded", "write failed: disk quota exceeded",
+                     "OSError: [Errno 69] Disc quota exceeded"):
             with self.subTest(text=text):
                 r = b3.classify(text)
                 self.assertEqual((r["kind"], r["rate_limited"]), ("ERROR", False))
@@ -89,8 +93,35 @@ class TestClassify(unittest.TestCase):
         self.assertEqual((r["kind"], r["scope"], r["reset_seconds"]), ("LIMIT", "daily", 3 * 3600))
         self.assertEqual(r["raw"], "You've hit your usage limit.")
 
+    def test_reset_durations_and_clock_times(self):
+        for text, secs in (("Resets in 3h20m15s.", 12015), ("Resets in 3h20m.", 12000), ("Resets in 2h 5m", 7500),
+                           ("try again in 1.898s", 1.898), ("Resets in 1 day, 2 hours", 93600)):
+            with self.subTest(text=text):
+                self.assertAlmostEqual(b3.parse_reset_seconds(text), secs)
+        now = b3.dt.datetime(2026, 12, 23, 14, 0, tzinfo=b3.UTC)
+        for text, secs in (("try again at 3:15 PM UTC", 4500), ("resets 3pm (UTC)", 3600), ("try again at 1:59 PM UTC", 0),
+                           ("try again at 9:00 AM UTC", 19 * 3600), ("try again at 12:30 AM UTC", 10.5 * 3600),
+                           ("try again at Dec 24th, 2026 3:15 PM UTC", 86400 + 4500), ("resets Jan 2 at 2pm UTC", 10 * 86400),
+                           ("resets 3pm (Europe/Paris)", None), ("resets 3pm PST", None),
+                           ("resets tomorrow at 3pm UTC", None), ("resets Monday at 3pm UTC", None), ("resets 3pm UTC or later", 3600), ("resets 13pm", None), ("resets Feb 31 at 3pm UTC", None)):
+            with self.subTest(text=text):
+                self.assertEqual(b3.clock_seconds(b3.CLOCK_RE.search(text), now), secs)
+
+    def test_local_reset_time_after_a_clock_change(self):
+        self.addCleanup(b3.time.tzset)  # runs after the patch is undone
+        with mock.patch.dict(os.environ, {"TZ": "CET-1CEST,M3.5.0,M10.5.0/3"}):
+            b3.time.tzset()  # clocks change on 29 March 2026: 3 PM on the 30th is 13:00 UTC
+            now = b3.dt.datetime(2026, 3, 28, 12, 0, tzinfo=b3.UTC)
+            self.assertEqual(b3.clock_seconds(b3.CLOCK_RE.search("try again at Mar 30, 2026 3:00 PM"), now), 49 * 3600)
+
+    def test_streams_are_classified_separately(self):
+        limit = "You've hit your usage limit. Resets in 3 hours."
+        self.assertEqual(b3.classify_run(limit, ("y" * 400 + "\n") * 20, 1, False)["kind"], "LIMIT")
+        self.assertEqual(b3.classify_run("You've hit your usage limit.", "week 3 report", 1, False)["scope"], "unknown")
+        self.assertEqual(b3.classify_run("fatal: boom", limit, 1, False)["kind"], "LIMIT")
+
     def test_secret_scan(self):
-        self.assertIn("aws-access-key", b3.detect_leaks("key=AKIAABCDEFGHIJKLMNOP"))
+        self.assertIn("aws-access-key", b3.detect_leaks("key=AKIA" "ABCDEFGHIJKLMNOP"))
         self.assertEqual(b3.detect_leaks("plain text"), [])
 
 
@@ -231,7 +262,7 @@ class TestRun(Base):
         self.assertIn("STATUS: ERROR", r.stdout)
 
     def test_brief_with_secret_refused(self):
-        (self.tmp / "bad.md").write_text("use key AKIAABCDEFGHIJKLMNOP please\n")
+        (self.tmp / "bad.md").write_text("use key AKIA" "ABCDEFGHIJKLMNOP please\n")
         r = self.b3("run", "codex", "--brief", str(self.tmp / "bad.md"))
         self.assertEqual(r.returncode, b3.EXIT_REFUSED)
         self.assertEqual(self.calls(), [])
@@ -421,7 +452,7 @@ class TestGuard(Base):
 
 class TestGatesDoctor(Base):
     def test_secret_gate(self):
-        (self.repo / "a" / "leak.py").write_text('API_KEY = "AKIAABCDEFGHIJKLMNOP"\n')
+        (self.repo / "a" / "leak.py").write_text('API_KEY = "AKIA' 'ABCDEFGHIJKLMNOP"\n')
         r = self.b3("gates", "--only", "secrets")
         self.assertEqual(r.returncode, 1)
         self.assertIn("secrets:builtin", json.loads(r.stdout)["failed"])
@@ -446,7 +477,7 @@ class TestGatesDoctor(Base):
 
     def write_test(self, body, rel="tests/test_x.py"):
         path = self.repo / rel
-        path.parent.mkdir(exist_ok=True)
+        path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(body)
 
     UNITTEST = "import unittest\nclass T(unittest.TestCase):\n    def test_a(self):\n        self.assertTrue({})\n"
@@ -457,6 +488,54 @@ class TestGatesDoctor(Base):
         self.assertIn(".3brains.json", out["results"][0]["detail"])
         self.write_test("import unittest\n")  # a test file without tests
         self.assertEqual(self.gate(code=b3.EXIT_INCOMPLETE)["status"], "INCOMPLETE")
+
+    def test_zero_tests_from_any_command_is_incomplete(self):
+        for output in ("Ran 0 tests in 0.000s\\n\\nOK", "no tests ran in 0.01s", "?   example.com/m [no test files]",
+                       "ok   example.com/m 0.01s [no tests to run]", "running 0 tests\\n\\ntest result: ok. 0 passed; 0 failed"):
+            with self.subTest(output=output):
+                self.gate("--test-cmd", f"printf '{output}\\n'", code=b3.EXIT_INCOMPLETE)
+        for output in ("Ran 0 tests in 0.0s\\nRan 3 tests in 0.1s", "running 0 tests\\nrunning 2 tests",
+                       "? a [no test files]\\nok   b 0.01s", "? a [no test files]\\nok   b (cached)", "12 passed in 1s"):
+            with self.subTest(output=output):
+                self.assertNotIn("note", self.gate("--test-cmd", f"printf '{output}\\n'", code=0)["results"][0])
+        self.assertEqual(self.gate("--test-cmd", "echo 'Ran 0 tests in 0s'; exit 1", code=1)["status"], "FAIL")
+        self.assertIn("does not show", self.gate("--test-cmd", "true", code=0)["results"][0]["note"])
+
+    def test_gate_names_are_checked(self):
+        for names in ("test", "tests,lnt", "", ","):
+            with self.subTest(names=names):
+                r = self.b3("gates", "--only", names)
+                self.assertEqual((r.returncode, r.stdout), (b3.EXIT_ERROR, ""))
+                self.assertIn("choose from", r.stderr)
+        r = self.b3("gates", "--only", " secrets , sast")
+        self.assertEqual([x["name"] for x in json.loads(r.stdout)["results"]][0], "secrets:builtin")
+        r = self.b3("gates", "--only", "sast")  # nothing ran at all
+        self.assertEqual((r.returncode, json.loads(r.stdout)["status"]), (b3.EXIT_INCOMPLETE, "INCOMPLETE"))
+
+    def test_tests_that_unittest_cannot_run_are_reported(self):
+        cases = {"tests/unit/test_b.py": self.UNITTEST.format(False), "tests/b_test.py": self.UNITTEST.format(False),
+                 "test_root.py": self.UNITTEST.format(False), "tests/test_b.py": "def test_b():\n    assert False\n"}
+        with mock.patch.object(b3.shutil, "which", return_value=None), mock.patch.object(b3, "_has_module", return_value=False):
+            for rel, body in cases.items():
+                with self.subTest(rel=rel):
+                    self.write_test(self.UNITTEST.format(True))
+                    self.write_test(body, rel)
+                    args = mock.Mock(test_cmd=None)
+                    result = b3.tests_gate(args, str(self.repo))
+                    self.assertEqual(result["status"], "skipped")
+                    self.assertIn(rel, result["detail"])
+                    self.write_test(self.UNITTEST.format(False))  # a real failure still wins
+                    self.assertEqual(b3.tests_gate(args, str(self.repo))["status"], "fail")
+                    (self.repo / rel).unlink()
+            self.write_test(self.UNITTEST.format(True), "tests/unit/test_c.py")
+            self.write_test("", "tests/unit/__init__.py")
+            self.write_test(self.UNITTEST.format(True))
+            self.assertEqual(b3.tests_gate(mock.Mock(test_cmd=None), str(self.repo))["status"], "pass")
+
+    def test_pytest_suffix_names_are_detected(self):
+        self.write_test("def test_a():\n    pass\n", "tests/foo_test.py")
+        with mock.patch.object(b3, "_has_module", return_value=True):
+            self.assertTrue(b3.python_test_cmd(self.repo)[0].endswith("-m pytest -q"))
 
     def test_a_failed_gate_wins_over_missing_tests(self):
         (self.repo / "a" / "leak.py").write_text('API_KEY = "AKIA' + 'ABCDEFGHIJKLMNOP"\n')

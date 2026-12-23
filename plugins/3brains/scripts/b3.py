@@ -21,6 +21,7 @@ import stat
 import tempfile
 import subprocess
 import sys
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -231,20 +232,21 @@ def detect_leaks(text):
 # code and context-size errors say that too.
 STRONG_RE = re.compile(
     r"\b(?:hit|reached|exceeded|exhausted) your (?!(?:max\w* )?(?:token|context|output|input|time|size|retry|recursion|memory)\b)"
-    r"[^\n]{0,40}?\b(?:limit|quota|capacity|credits?)\b"
-    r"|\b(?:usage|quota|(?:daily|weekly|monthly)(?: \w+)?|session|hour|credits?|message)[ _-]limit(?: has been| was|:)?[ _-]*(?:reached|exceeded|hit)\b"
-    r"|\b(?:reached|exceeded|hit) the (?:usage|quota|daily|weekly|monthly)\b[^\n]{0,20}\blimit\b"
+    r"[^\n]{0,40}?\b(?:limits?|quota|capacity|credits?|cap)\b"
+    r"|\b(?:usage|quota|(?:daily|weekly|monthly)(?: \w+)?|session|hour|credits?|message)[ _-]limits?(?: have been| has been| was|:)?[ _-]*(?:reached|exceeded|hit)\b"
+    r"|\b(?:reached|exceeded|hit) the (?:usage|quota|daily|weekly|monthly)\b[^\n]{0,20}\blimits?\b"
     r"|\b(?:quota|credits?)(?: has been| have been| was|:)?[ _-]*(?:exceeded|exhausted|depleted|reached)\b"
     r"|\bout of (?:usage|credits)\b"
     r"|\binsufficient[_ ]quota\b",
     re.I,
 )
-RATE_RE = re.compile(r"\brate[ _-]?limit(?:s|ed|ing)?(?:\b|_)|resource[ _](?:has been )?exhausted", re.I)
+RATE_RE = re.compile(r"\brate[ _-]?limit(?:s|ed|ing)?(?:\b|_)|\bratelimit(?:exceeded|reached|error)|resource[ _](?:has been )?exhausted", re.I)
 # Test failures, tracebacks, diffs and search results quoted in a transcript are not provider messages.
 NOISE_RE = re.compile(
     r"\b(?:Assertion|Value|Type|Key|Name|Index|Attribute|Syntax)Error\b|\bassert\w*\b|\bexpected\b|\bdef \w+\(|\btest_\w+"
     r"|^\s*(?:E\s{2,}|[+\-]\s*\S|#|//|>|FAIL|PASS|ok\b|not ok\b|File \"|\d+[:|](?!\d))"
-    r"|^\s*[\w./-]+\.\w{1,5}:\d+",
+    r"|^\s*[\w./-]+\.\w{1,5}:\d+"
+    r"|[Dd]is[ck] quota|\b(?:Errno|os error) 122\b",  # a full disk quota is a local problem
 )
 FINAL_LINES = 20  # a CLI prints the error that ended the run at the end of a stream
 SERVER_RE = re.compile(
@@ -256,13 +258,20 @@ SERVER_RE = re.compile(
 UNIT = {"d": 86400, "day": 86400, "days": 86400, "h": 3600, "hr": 3600, "hrs": 3600, "hour": 3600, "hours": 3600,
         "m": 60, "min": 60, "mins": 60, "minute": 60, "minutes": 60, "s": 1, "sec": 1, "secs": 1, "second": 1, "seconds": 1}
 REL_RE = re.compile(
-    r"(?:reset|resets|try again|retry|available again|wait)[^\n]{0,30}?((?:\d+\s*(?:days?|d|hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)\b[\s,]*(?:and\s*)?)+)",
+    r"(?:reset|resets|try again|retry|available again|wait)[^\n]{0,30}?((?:\d+(?:\.\d+)?\s*(?:days?|d|hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)(?![A-Za-z])[\s,]*(?:and\s*)?)+)",
     re.I,
 )
 ISO_RE = re.compile(
     r"(?:reset|resets|try again|available)[^\n]{0,40}?(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2})?(?:Z|[+-]\d{2}:?\d{2})?)",
     re.I,
 )
+CLOCK_RE = re.compile(
+    r"(?:reset|resets|try again|available)[^\n]{0,30}?"
+    r"(?:\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]* (\d{1,2})(?:st|nd|rd|th)?,?(?: (\d{4}),?)?(?: at)? )?"
+    r"\b(\d{1,2})(?::(\d{2}))?\s*([ap])m\b(?:\s*\(?([A-Za-z]+(?:/\w+)?))?",
+    re.I,
+)
+MONTHS = "jan feb mar apr may jun jul aug sep oct nov dec".split()
 RETRY_AFTER_RE = re.compile(r"retry[- ]after[:= ]+(\d+)", re.I)
 PREAMBLE_RE = re.compile(r"(?i)^(i'll|i will|i'm going to|i am going to|i need to|let me|first,? (?:i'll|i will|let me)|before )")
 STRUCT_RE = re.compile(r"(?m)^\s*(#{1,6} |[-*] |\d+[.)] |```)")
@@ -277,6 +286,33 @@ def is_preamble_only(text):
 PERM_RE = re.compile(r"cannot prompt|auto-?denied|permission[^\n]{0,30}denied|dangerously-skip-permissions|required (?:a|the) \"?\w+\"? permission", re.I)
 
 
+def clock_seconds(m, current=None):
+    """Seconds until a CLOCK_RE match such as "3:15 PM" or "Dec 24th, 2026 3:15 PM" (local time unless UTC)."""
+    month, day, year, hour, minute, half, zone = m.groups()
+    utc = bool(zone) and zone.upper() in ("UTC", "GMT")
+    if zone and not utc and ("/" in zone or (zone.isupper() and 2 <= len(zone) <= 5)):
+        return None  # other zones cannot be resolved on every supported Python
+    if not month and re.search(r"\b(?:tomorrow|(?:mon|tues|wednes|thurs|fri|satur|sun)day)\b", m.group(0), re.I):
+        return None
+    if not 1 <= int(hour) <= 12:
+        return None
+    current = current or now()
+    local = (current if utc else current.astimezone()).replace(tzinfo=None)
+    try:
+        at = local.replace(hour=int(hour) % 12 + (12 if half.lower() == "p" else 0), minute=int(minute or 0), second=0, microsecond=0)
+        if month:
+            at = at.replace(month=MONTHS.index(month.lower()) + 1, day=int(day), year=int(year or at.year))
+            if not year and (at - local).days < -180:
+                at = at.replace(year=at.year + 1)
+        elif (at - local).total_seconds() < -600:
+            at += dt.timedelta(days=1)  # that time has passed today, so it means tomorrow
+    except ValueError:
+        return None
+    # attach the zone last, so the offset is the one in force at that moment
+    at = at.replace(tzinfo=UTC) if utc else at.astimezone()
+    return max(0.0, (at - current).total_seconds())
+
+
 def parse_reset_seconds(text):
     m = ISO_RE.search(text)
     if m:
@@ -286,24 +322,23 @@ def parse_reset_seconds(text):
             pass
     m = REL_RE.search(text)
     if m:
-        total = sum(int(n) * UNIT[u.lower()] for n, u in re.findall(r"(\d+)\s*([A-Za-z]+)", m.group(1)) if u.lower() in UNIT)
+        total = sum(float(n) * UNIT[u.lower()] for n, u in re.findall(r"(\d+(?:\.\d+)?)\s*([A-Za-z]+)", m.group(1)) if u.lower() in UNIT)
         if total:
             return float(total)
     m = RETRY_AFTER_RE.search(text)
     if m:
         return float(m.group(1))
+    m = CLOCK_RE.search(text)
+    if m:
+        return clock_seconds(m)
     return None
-
-
-def final_lines(text):
-    return "\n".join([line for line in text.splitlines() if line.strip()][-FINAL_LINES:])
 
 
 def classify(text, code=1, timed_out=False):
     """Return dict(kind=OK|LIMIT|TRANSIENT|ERROR, scope, reset_seconds, rate_limited, raw)."""
     if code == 0 and not timed_out:
         return {"kind": "OK", "scope": "unknown", "reset_seconds": None, "rate_limited": False, "raw": ""}
-    lines = text[-6000:].splitlines()
+    lines = [line[:2000] for line in text.splitlines() if line.strip()][-FINAL_LINES:]
 
     def find(rx):
         """Index of the last provider message matching rx, or None."""
@@ -336,6 +371,12 @@ def classify(text, code=1, timed_out=False):
     return {"kind": kind, "scope": scope, "reset_seconds": secs, "rate_limited": bool(rate or strong), "raw": raw}
 
 
+def classify_run(err, out, code, timed_out):
+    """Classify each stream on its own, so that one cannot push out or colour a message in the other."""
+    order = ("LIMIT", "TRANSIENT", "ERROR", "OK")
+    return min((classify(text, code, timed_out) for text in (err, out)), key=lambda v: order.index(v["kind"]))
+
+
 # ------------------------------------------------------------------- limits
 def limits_path(cwd=None):
     return state_dir(cwd) / "limits.json"
@@ -347,12 +388,14 @@ def limits_load(cwd=None):
 
 
 def limits_record(agent, secs, scope, raw, cwd=None):
-    if secs is None:
+    estimated = secs is None
+    if estimated:
         secs = 24 * 3600 if scope == "weekly" else 3600
     path = limits_path(cwd)
     with state_lock(path.parent):
         data = read_state_json(path, {})
-        data[agent] = {"until": iso(now() + dt.timedelta(seconds=secs)), "scope": scope, "raw": raw, "recorded": iso(now())}
+        data[agent] = {"until": iso(now() + dt.timedelta(seconds=secs)), "scope": scope, "raw": raw, "recorded": iso(now()),
+                       "estimated": estimated}
         write_json_atomic(path, data)
     return data[agent]
 
@@ -377,7 +420,8 @@ def limits_state(agent, cwd=None):
     except (KeyError, ValueError):
         return {"agent": agent, "state": "available"}
     st = "limited" if until > now() else "probe_due"
-    return {"agent": agent, "state": st, "until": e["until"], "scope": e.get("scope", "unknown"), "raw": e.get("raw", "")}
+    return {"agent": agent, "state": st, "until": e["until"], "scope": e.get("scope", "unknown"), "raw": e.get("raw", ""),
+            "estimated": bool(e.get("estimated"))}
 
 
 # ------------------------------------------------------------------- runlog
@@ -560,16 +604,35 @@ def is_plan_pointer(text):
                           r"|\b(?:see|read|refer to|find|available|located|is in|is at|can be found)\b", t, re.S))
 
 
-DRAIN_SECONDS = 5  # how long to wait for remaining output once the agent has been killed
+DRAIN_SECONDS = 5  # how long to wait for remaining output once the agent has ended
 
 
-def as_text(data):
-    """Partial output attached to TimeoutExpired is bytes even in text mode."""
-    return data.decode("utf-8", "replace") if isinstance(data, bytes) else data or ""
+class PipeReader(threading.Thread):
+    """Collect a pipe in the background, so a process that keeps it open cannot block b3."""
+
+    def __init__(self, pipe):
+        super().__init__(daemon=True)
+        self.pipe, self.chunks = pipe, []
+        self.start()
+
+    def run(self):
+        while True:
+            try:
+                data = os.read(self.pipe.fileno(), 65536)
+            except (OSError, ValueError):
+                return
+            if not data:
+                return
+            self.chunks.append(data)
+
+    def text(self):
+        data = b"".join(list(self.chunks)).decode("utf-8", "replace")
+        return data.replace("\r\n", "\n").replace("\r", "\n")
 
 
 def agent_run(cmd, cwd, timeout, stdin=None):
-    p, pending = None, None
+    """Run an agent. Return (exit code, stdout, stderr, timed out, whether a detached process holds the output)."""
+    p, pending, readers = None, None, []
     killed, cleaning = False, False
 
     def kill_group():
@@ -590,36 +653,44 @@ def agent_run(cmd, cwd, timeout, stdin=None):
             raise SystemExit(128 + signum)
 
     handlers = {}
+    source = None
     try:
         for sig in (signal.SIGTERM, signal.SIGHUP):
             if signal.getsignal(sig) != signal.SIG_IGN:  # nohup and similar: stay ignored
                 handlers[sig] = signal.signal(sig, interrupted)
+        if stdin is not None:
+            source = tempfile.TemporaryFile()  # private and unlinked; needs no writer while the agent runs
+            source.write(stdin.encode("utf-8"))
+            source.seek(0)
+        timed_out = False
         try:
-            p = subprocess.Popen(cmd, cwd=cwd, stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
-                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                                 encoding="utf-8", errors="replace", start_new_session=True)
+            p = subprocess.Popen(cmd, cwd=cwd, stdin=subprocess.DEVNULL if source is None else source,
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0, start_new_session=True)
             if pending is not None:
                 raise SystemExit(128 + pending)
-            out, err = p.communicate(stdin, timeout=timeout)
-            return p.returncode, out, err, False
+            readers = [PipeReader(p.stdout), PipeReader(p.stderr)]
+            code = p.wait(timeout)
         except subprocess.TimeoutExpired:
-            pass
+            code, timed_out = 124, True
         finally:
             kill_group()
-        try:
-            out, err = p.communicate(timeout=DRAIN_SECONDS)
-        except subprocess.TimeoutExpired as e:
-            # a descendant that left the process group still holds the pipes: keep what was read
-            out = as_text(e.output)
-            err = as_text(e.stderr) + "\n[b3] a detached process kept the agent output open and may still be running"
-        return 124, out, err, True
+        p.wait()
+        deadline = time.monotonic() + DRAIN_SECONDS
+        for reader in readers:
+            reader.join(max(0.0, deadline - time.monotonic()))
+        # only a process that left the group can still hold the pipes; keep what was read
+        detached = any(reader.is_alive() for reader in readers)
+        return code, readers[0].text(), readers[1].text(), timed_out, detached
     finally:
         cleaning = True
         try:
+            if source is not None:
+                source.close()
             if p is not None:
                 p.wait()
-                for stream in (p.stdin, p.stdout, p.stderr):
-                    if stream is not None:
+                busy = [reader.pipe for reader in readers if reader.is_alive()]
+                for stream in (p.stdout, p.stderr):
+                    if stream not in busy:
                         stream.close()
         finally:
             for sig, handler in handlers.items():
@@ -660,7 +731,7 @@ def cmd_run(a):
     st = limits_state(agent, workdir)
     if st["state"] == "limited":
         emit([("STATUS", "LIMIT_REACHED"), ("AGENT", agent), ("SCOPE", st["scope"]), ("RESET_AT", st["until"]),
-              ("RAW", st.get("raw", "")), ("NOTE", "cached; agent not invoked")])
+              ("RESET_ESTIMATED", str(st.get("estimated", False)).lower()), ("RAW", st.get("raw", "")), ("NOTE", "cached; agent not invoked")])
         return EXIT_LIMIT
     scale = float(os.environ.get("B3_TIMEOUT_SCALE", "1"))
     base = (CODEX_TIMEOUT if agent == "codex" else AGY_TIMEOUT)[effort]
@@ -684,17 +755,18 @@ def cmd_run(a):
     progress(f"starting {agent}: mode={mode if agent == 'codex' else 'plan'}, sandbox={sandbox}, timeout={timeout}s")
     retry_delay = float(os.environ.get("B3_RETRY_DELAY", "30"))
     started = time.time()
-    verdict, last, retry_note = None, None, []
+    verdict, last, retry_note, detached = None, None, [], False
     for attempt in range(2):
         timed_out = False
         try:
-            code, out, err, timed_out = agent_run(cmd, workdir, timeout, stdin)
+            code, out, err, timed_out, held = agent_run(cmd, workdir, timeout, stdin)
         except FileNotFoundError:
             emit([("STATUS", "ERROR"), ("AGENT", agent), ("EXIT", "127"), ("RAW", f"{cmd[0]} not found on PATH")])
             runlog_add({"agent": agent, "mode": mode, "effort": effort, "status": "ERROR", "id": run_id}, workdir)
             return EXIT_ERROR
         last = (code, out, err, timed_out)
-        verdict = classify(final_lines(err) + "\n" + final_lines(out), code, timed_out)
+        detached = detached or held
+        verdict = classify_run(err, out, code, timed_out)
         if verdict["kind"] != "TRANSIENT" or attempt == 1:
             break
         if check:
@@ -703,6 +775,9 @@ def cmd_run(a):
                 touched = any(check.changed())
             except SNAPSHOT_ERRORS:
                 touched = True
+            if held:
+                retry_note = [("NOTE", "not retried: a process from the first attempt may still be writing; check it before re-running")]
+                break
             if touched:
                 retry_note = [("NOTE", "not retried: the agent may have left partial edits; review them before re-running")]
                 break
@@ -719,6 +794,9 @@ def cmd_run(a):
         kind = "LIMIT"  # repeated rate limiting is treated as a limit
     entry = {"id": run_id, "agent": agent, "mode": mode, "effort": effort, "duration_s": dur, "exit": code}
     wfields, wok, wcount = check.report() if check else ([], True, None)
+    if detached:
+        wfields = wfields + [("DETACHED_PROCESS", "a process that left the agent's group kept its output open and may still be running; "
+                                                  "check the working tree again before continuing")]
     if wcount is not None:
         entry["files_changed"] = wcount
     if wok is False:
@@ -734,20 +812,20 @@ def cmd_run(a):
     if code == 0 and not timed_out and not out.strip() and (agent == "agy" or mode == "review"):
         emit([("STATUS", "EMPTY_OUTPUT"), ("AGENT", agent), ("EXIT", code),
               ("RAW", (err.strip().splitlines() or [""])[-1][:300]),
-              ("NOTE", "agent exited 0 but produced no output; treated as a failure, not a result")])
+              ("NOTE", "agent exited 0 but produced no output; treated as a failure, not a result")] + wfields)
         runlog_add({**entry, "status": "EMPTY_OUTPUT"}, workdir)
         return EXIT_ERROR
     if code == 0 and not timed_out and agent == "agy" and (is_preamble_only(out) or is_plan_pointer(out)):
         status = "PREAMBLE_ONLY" if is_preamble_only(out) else "NO_PLAN_BODY"
         emit([("STATUS", status), ("AGENT", agent), ("EXIT", code), ("RAW", out.strip()[:300]),
               ("NOTE", "agent printed only an announcement or plan file reference without a plan body. "
-                       "Retry once; if it repeats, fail over to another planner")])
+                       "Retry once; if it repeats, fail over to another planner")] + wfields)
         runlog_add({**entry, "status": status}, workdir)
         return EXIT_ERROR
     if kind == "LIMIT":
         rec = limits_record(agent, verdict["reset_seconds"], verdict["scope"], verdict["raw"], workdir)
         fields = [("STATUS", "LIMIT_REACHED"), ("AGENT", agent), ("SCOPE", rec["scope"]), ("RESET_AT", rec["until"]),
-                  ("RAW", verdict["raw"])]
+                  ("RESET_ESTIMATED", str(rec["estimated"]).lower()), ("RAW", verdict["raw"])]
         # on a limit the changed files are the partial state handed to the substitute
         emit(fields + [("PARTIAL_STATE" if k == "CHANGED_FILES" else k, v) for k, v in wfields])
         runlog_add({**entry, "status": "LIMIT"}, workdir)
@@ -1034,15 +1112,33 @@ def cmd_split(a):
 
 
 # --------------------------------------------------------------------- gates
+def run_command(cmd, cwd, timeout=900):
+    """(exit code or None on timeout, combined output)."""
+    try:
+        p = subprocess.run(cmd, cwd=cwd, shell=isinstance(cmd, str), capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", timeout=timeout)
+        return p.returncode, p.stdout + "\n" + p.stderr
+    except subprocess.TimeoutExpired:
+        return None, f"timed out after {timeout}s"
+
+
 def run_gate(name, cmd, cwd, timeout=900):
     try:
-        p = subprocess.run(cmd, cwd=cwd, shell=isinstance(cmd, str), capture_output=True, text=True, timeout=timeout)
-        tail = "\n".join((p.stdout + p.stderr).strip().splitlines()[-15:])
-        return {"name": name, "status": "pass" if p.returncode == 0 else "fail", "detail": tail}
-    except subprocess.TimeoutExpired:
-        return {"name": name, "status": "fail", "detail": f"timed out after {timeout}s"}
+        code, output = run_command(cmd, cwd, timeout)
     except OSError as e:
         return {"name": name, "status": "skipped", "detail": str(e)}
+    return {"name": name, "status": "pass" if code == 0 else "fail", "detail": last_lines(output)}
+
+
+def last_lines(output):
+    return "\n".join(output.strip().splitlines()[-15:])
+
+
+# How pytest, unittest, go, cargo and node report that nothing ran, and that something did.
+NO_TESTS_RE = re.compile(r"^(?:=+ )?no tests ran\b|^Ran 0 tests in |^NO TESTS RAN|\[no test files\]|\[no tests to run\]"
+                         r"|^running 0 tests$|^\S+ tests 0$", re.M)
+TESTS_RAN_RE = re.compile(r"^Ran [1-9]\d* tests? in |\b[1-9]\d* (?:passed|failed)\b|^running [1-9]\d* tests?$"
+                          r"|^(?:ok|FAIL)[ \t]+\S+[ \t]+(?:\(cached\)|[\d.]+s)(?!.*\[no tests to run\])|^\S+ tests [1-9]\d*$", re.M)
 
 
 def added_lines(cwd):
@@ -1076,26 +1172,40 @@ def configured_test_cmd(cwd):
 
 
 def python_test_cmd(p):
-    """(command, reason it is missing) for a Python project; (None, "") when it has no Python tests."""
-    in_dir = [f for f in (p / "tests").rglob("test*.py") if f.is_file()] if (p / "tests").is_dir() else []
-    files = in_dir or [f for f in p.glob("test*.py") if f.is_file()]
+    """(command or None, reason the tests cannot all run); (None, "") when there are no Python tests."""
+    def tests_in(files):
+        return [f for f in files if f.is_file() and re.fullmatch(r"test.*\.py|.*_test\.py", f.name)]
+
+    tests = p / "tests"
+    in_dir = tests_in(tests.rglob("*.py")) if tests.is_dir() else []
+    at_root = tests_in(p.glob("*.py"))
+    files = in_dir + at_root
     if not files and not (p / "pytest.ini").exists() and not (p / "pyproject.toml").exists():
         return None, ""
     py = shlex.quote(sys.executable)
     if shutil.which("pytest") or _has_module("pytest"):
         return f"{py} -m pytest -q", ""
-    text = "\n".join(f.read_text(encoding="utf-8", errors="replace") for f in files)
-    if re.search(r"^\s*(?:import|from)\s+pytest\b", text, re.M):
+    texts = {f: f.read_text(encoding="utf-8", errors="replace") for f in files}
+    if any(re.search(r"^\s*(?:import|from)\s+pytest\b", t, re.M) for t in texts.values()):
         return None, "the tests need pytest, which is not installed"
-    if not re.search(r"^\s*(?:import|from)\s[^\n#]*\bunittest\b", text, re.M):
+    if not any(re.search(r"^\s*(?:import|from)\s[^\n#]*\bunittest\b", t, re.M) for t in texts.values()):
         return None, "no unittest tests found and pytest is not installed"
-    start = " -s tests" + (" -t ." if (p / "tests" / "__init__.py").exists() else "") if in_dir else ""
-    return f"{py} -m unittest discover{start}", ""
+
+    def missed(f):
+        """unittest discovery skips other names, folders that are not packages, and plain test functions."""
+        folders = [d for d in f.parents if tests in d.parents] if f in in_dir else []
+        return (not re.fullmatch(r"test\w*\.py", f.name) or any(not (d / "__init__.py").exists() for d in folders)
+                or bool(in_dir) and f in at_root or bool(re.search(r"^(?:async )?def test", texts[f], re.M)))
+
+    left = sorted(str(f.relative_to(p)) for f in files if missed(f))
+    reason = f"unittest does not run all tests in: {', '.join(left[:5])}" + (" and more" if len(left) > 5 else "") if left else ""
+    start = " -s tests" + (" -t ." if (tests / "__init__.py").exists() else "") if in_dir else ""
+    return f"{py} -m unittest discover{start}", reason
 
 
 def tests_gate(a, cwd):
     p = Path(cwd)
-    cmd, where, reason, python = a.test_cmd, cwd, "", False
+    cmd, where, reason = a.test_cmd, cwd, ""
     if not cmd:
         cmd, where = configured_test_cmd(cwd) or (None, cwd)
     if not cmd:
@@ -1104,7 +1214,6 @@ def tests_gate(a, cwd):
             cmd = "npm test --silent"
         else:
             cmd, reason = python_test_cmd(p)
-            python = bool(cmd)
     if not cmd:
         if (p / "go.mod").exists():
             cmd = "go test ./..."
@@ -1115,16 +1224,26 @@ def tests_gate(a, cwd):
     if not cmd:
         return {"name": "tests", "status": "skipped", "detail": (reason or "no test command detected")
                 + f"; pass --test-cmd or set test_cmd in {GATES_CONFIG}"}
-    result = run_gate("tests", cmd, where)
-    # pytest and unittest wording for a run that collected nothing (unittest exits 0 before Python 3.12)
-    if python and re.search(r"^(?:no tests ran\b.*|Ran 0 tests in .*|NO TESTS RAN)$", result["detail"], re.M):
-        result = {**result, "status": "skipped", "detail": "the test command found no tests\n" + result["detail"]}
-    return {**result, "command": cmd}
+    code, output = run_command(cmd, where)
+    result = {"name": "tests", "status": "pass" if code == 0 else "fail", "detail": last_lines(output), "command": cmd}
+    ran = TESTS_RAN_RE.search(output)
+    if code in (0, 5) and not ran and NO_TESTS_RE.search(output):  # 5: pytest, and unittest from Python 3.12
+        result.update(status="skipped", detail="the test command found no tests\n" + result["detail"])
+    elif code == 0 and reason:
+        result.update(status="skipped", detail=reason + "\n" + result["detail"])
+    elif code == 0 and not ran:
+        result["note"] = "the command succeeded, but its output does not show whether any test ran"
+    return result
+
+
+GATES = ("tests", "lint", "secrets", "sast", "audit")
 
 
 def cmd_gates(a):
     cwd = str(Path(a.workdir or os.getcwd()).resolve())
-    only = set(a.only.split(",")) if a.only else None
+    only = {n.strip() for n in a.only.split(",") if n.strip()} if a.only is not None else None
+    if only is not None and (not only or only - set(GATES)):
+        raise ValueError(f"--only: unknown or missing gate {', '.join(sorted(only - set(GATES)))}; choose from {', '.join(GATES)}")
     results = []
 
     def want(n):
@@ -1167,13 +1286,15 @@ def cmd_gates(a):
                 results.append(run_gate("audit:npm", ["npm", "audit", "--audit-level=high"], cwd))
             if shutil.which("govulncheck") and (p / "go.mod").exists():
                 results.append(run_gate("audit:go", ["govulncheck", "./..."], cwd))
+            if not any(r["name"].startswith("audit") for r in results):
+                results.append({"name": "audit", "status": "skipped", "detail": "no audit tool matches this project"})
         else:
             results.append({"name": "audit", "status": "skipped",
                             "detail": "dependency audits need network; set B3_ALLOW_NETWORK_AUDIT=1 to enable"})
     failed = [r["name"] for r in results if r["status"] == "fail"]
     skipped = [r["name"] for r in results if r["status"] == "skipped"]
-    # lint, SAST and audits are optional; a run without tests proves too little to pass
-    status = "FAIL" if failed else "INCOMPLETE" if "tests" in skipped else "PASS"
+    # lint, SAST and audits are optional; a run without tests, or without any result, proves too little to pass
+    status = "FAIL" if failed else "INCOMPLETE" if "tests" in skipped or len(skipped) == len(results) else "PASS"
     print(json.dumps({"status": status, "failed": failed, "skipped": skipped, "results": results}, indent=2))
     return {"FAIL": 1, "INCOMPLETE": EXIT_INCOMPLETE, "PASS": EXIT_OK}[status]
 
@@ -1305,7 +1426,7 @@ def agy_probe(cwd):
     detail = ""
     for _ in range(2):
         try:
-            code, out, err, timed_out = agent_run(
+            code, out, err, timed_out, _ = agent_run(
                 ["agy", "--mode", "plan", "-p", agy_brief(
                     "Run `git rev-parse --is-inside-work-tree` and reply with its output only.")], cwd, 180)
         except OSError as e:

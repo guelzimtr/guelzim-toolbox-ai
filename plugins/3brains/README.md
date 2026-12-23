@@ -66,7 +66,7 @@ agy timeouts for low, medium and high effort are 180, 420 and 900 seconds. Effor
 
 ## Run results and retries
 
-Both agents run in their own process session. The wrapper kills the process group and reaps the agent on every exit path, including successful runs, timeouts, keyboard interrupts, SIGTERM and SIGHUP. SIGTERM and SIGHUP exit with 128 plus the signal number. A process that left the group cannot be killed this way: after a timeout, `b3` waits at most 5 seconds for its output, returns what was read and warns that it may still be running. A signal that was already ignored, such as SIGHUP under `nohup`, stays ignored. Invalid UTF-8 in agent output is replaced so result checks and logs can continue. `--timeout` overrides the default for each attempt, and `B3_TIMEOUT_SCALE` scales the defaults. A transient failure is retried once after 30 seconds (`B3_RETRY_DELAY`), except when a writing agent has changed files or its changes cannot be checked. Repeated rate limiting is recorded as a usage limit. Limits are recognised from provider wording in the last 20 lines of each output stream; test failures, tracebacks and source lines that mention a limit are ignored. The caller handles other retries according to the protocol.
+Both agents run in their own process session. The wrapper kills the process group and reaps the agent on every exit path, including successful runs, timeouts, keyboard interrupts, SIGTERM and SIGHUP. SIGTERM and SIGHUP exit with 128 plus the signal number. A process that left the group cannot be killed this way: `b3` waits at most 5 seconds for its output once the agent has ended, keeps the agent's real result and prints `DETACHED_PROCESS`, because that process may still be running and writing files. A signal that was already ignored, such as SIGHUP under `nohup`, stays ignored. Invalid UTF-8 in agent output is replaced so result checks and logs can continue. `--timeout` overrides the default for each attempt, and `B3_TIMEOUT_SCALE` scales the defaults. A transient failure is retried once after 30 seconds (`B3_RETRY_DELAY`), except when a writing agent has changed files, its changes cannot be checked, or it left a detached process behind. Repeated rate limiting is recorded as a usage limit. Limits are recognised from provider wording in the last 20 lines of each output stream; test failures, tracebacks and source lines that mention a limit are ignored. `RESET_ESTIMATED: true` means the message gave no usable reset time and `RESET_AT` is a default (1 hour, or 24 hours for a weekly limit). The caller handles other retries according to the protocol.
 
 | Status | Exit | Meaning |
 |---|---:|---|
@@ -89,11 +89,11 @@ For a failed writing run, inspect `CHANGED_FILES` or `PARTIAL_STATE`, `SCOPE_VIO
 
 | Status | Exit | Meaning |
 |---|---:|---|
-| PASS | 0 | Nothing failed and the tests ran, or tests were left out with `--only`. |
+| PASS | 0 | Nothing failed. The test command succeeded, or tests were left out with `--only`. |
 | FAIL | 1 | At least one gate failed. |
-| INCOMPLETE | 16 | Nothing failed, but no tests ran. |
+| INCOMPLETE | 16 | Nothing failed, but no tests ran, some test files could not be run, or every requested gate was skipped. |
 
-Skipped lint, SAST and audit gates are listed but do not make the result incomplete. The test command is the first match of: `--test-cmd`, `test_cmd` in `.3brains.json`, `npm test`, pytest or `unittest`, `go test`, `cargo test`, `make test`. To set it for a project, commit `.3brains.json` in the repository root (a file in the `gates` working directory takes precedence):
+Skipped lint, SAST and audit gates are listed but do not make the result incomplete when another gate ran. Zero tests are recognised in pytest, unittest, go, cargo and node output. For other test commands `b3` can only trust the exit code; the result then carries a `note` saying that the output does not show whether any test ran. Unknown names in `--only` are an error (exit 12). The test command is the first match of: `--test-cmd`, `test_cmd` in `.3brains.json`, `npm test`, pytest or `unittest`, `go test`, `cargo test`, `make test`. To set it for a project, commit `.3brains.json` in the repository root (a file in the `gates` working directory takes precedence):
 
 ```json
 {"test_cmd": "cd backend && python3 -m unittest discover -s tests"}

@@ -518,7 +518,7 @@ class TestAgySafety(Base):
 
     def test_agy_secret_scan_precedes_invocation(self):
         brief = self.tmp / "brief.md"
-        brief.write_text("AKIAABCDEFGHIJKLMNOP")
+        brief.write_text("AKIA" "ABCDEFGHIJKLMNOP")
         r = self.b3("run", "agy", "--brief", str(brief))
         self.assertEqual(r.returncode, b3.EXIT_REFUSED)
         self.assertEqual(self.calls(), [])
@@ -551,11 +551,12 @@ class TestProcessSafety(Base):
         time.sleep(1.3)
         self.assertFalse((self.repo / "late-write").exists())
 
-    def test_timeout_returns_when_an_escaped_child_holds_the_output(self):
+    def run_escaped(self, mode, agent="codex"):
+        """Run a fake agent whose child leaves the process group and holds the output for 20 seconds."""
         started = time.monotonic()
         try:
-            result = self.b3("run", "codex", "--brief", str(self.tmp / "brief.md"), "--timeout", "1", mode="escaped_child")
-            self.assertLess(time.monotonic() - started, 12)
+            result = self.b3("run", agent, "--brief", str(self.tmp / "brief.md"), "--timeout", "3", mode=mode)
+            self.assertLess(time.monotonic() - started, 16)
         finally:
             pid = self.repo / "child-pid"
             if pid.exists():
@@ -563,10 +564,30 @@ class TestProcessSafety(Base):
                     os.kill(int(pid.read_text()), signal.SIGKILL)
                 except ProcessLookupError:
                     pass
-        self.assertEqual(result.returncode, b3.EXIT_ERROR, result.stdout + result.stderr)
-        self.assertIn("may still be running", result.stdout)
+        self.assertIn("DETACHED_PROCESS", result.stdout, result.stderr)
         output = next((self.repo / ".3brains" / "runs").glob("*.out")).read_text()
-        self.assertIn("partial \u00e9 result", output)
+        if mode != "escaped_empty":
+            self.assertIn("partial \u00e9 result", output)
+        return result
+
+    def test_no_retry_while_an_escaped_child_may_still_write(self):
+        (self.repo / ".git" / "info" / "exclude").write_text("child-pid*\n")  # the fake's marker is not an agent edit
+        result = self.run_escaped("escaped_transient")
+        self.assertEqual(result.returncode, b3.EXIT_TRANSIENT, result.stdout)
+        self.assertIn("CHANGED_FILES: []", result.stdout)
+        self.assertIn("not retried: a process", result.stdout)
+        self.assertEqual(self.calls(), ["codex"])
+
+    def test_empty_reply_still_reports_an_escaped_child(self):
+        self.assertIn("STATUS: EMPTY_OUTPUT", self.run_escaped("escaped_empty", "agy").stdout)
+
+    def test_timeout_returns_when_an_escaped_child_holds_the_output(self):
+        self.assertEqual(self.run_escaped("escaped_child").returncode, b3.EXIT_ERROR)
+
+    def test_finished_run_keeps_its_result_when_an_escaped_child_holds_the_output(self):
+        result = self.run_escaped("escaped_after_done")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn("STATUS: OK", result.stdout)
 
     def test_ignored_hangup_stays_ignored(self):
         proc = subprocess.Popen([sys.executable, str(B3), "run", "codex", "--brief", str(self.tmp / "brief.md"), "--timeout", "2"],
@@ -648,29 +669,32 @@ class TestProcessSafety(Base):
         time.sleep(1.2)
         self.assertFalse((self.repo / "late-write").exists())
 
-    def test_unexpected_communication_error_kills_and_reaps(self):
+    def test_unexpected_error_kills_and_reaps(self):
         handlers = {sig: signal.getsignal(sig) for sig in (signal.SIGTERM, signal.SIGHUP)}
-        with mock.patch.object(b3.subprocess, "Popen") as popen, mock.patch.object(b3.os, "killpg") as killpg:
-            process = popen.return_value
-            process.pid = 123
-            process.communicate.side_effect = RuntimeError("communication failed")
-            with self.assertRaisesRegex(RuntimeError, "communication failed"):
-                b3.agent_run(["agent"], self.repo, 5)
-            killpg.assert_called_once_with(123, signal.SIGKILL)
-            process.wait.assert_called_once()
+        started, real = [], subprocess.Popen
+
+        def popen(*args, **kwargs):
+            started.append(real(*args, **kwargs))
+            return started[-1]
+
+        with mock.patch.object(b3.subprocess, "Popen", side_effect=popen), \
+                mock.patch.object(b3, "PipeReader", side_effect=RuntimeError("reader failed")):
+            with self.assertRaisesRegex(RuntimeError, "reader failed"):
+                b3.agent_run(["sleep", "20"], self.repo, 5)
+        self.assertEqual(started[0].returncode, -signal.SIGKILL)
+        self.assertTrue(started[0].stdout.closed and started[0].stderr.closed)
         self.assertEqual({sig: signal.getsignal(sig) for sig in handlers}, handlers)
 
     def test_normal_exit_tolerates_gone_or_zombie_group(self):
         for error in (ProcessLookupError, PermissionError):
-            with self.subTest(error=error), mock.patch.object(b3.subprocess, "Popen") as popen, \
-                    mock.patch.object(b3.os, "killpg", side_effect=error) as killpg:
-                process = popen.return_value
-                process.pid = 123
-                process.returncode = 0
-                process.communicate.return_value = ("done", "")
-                self.assertEqual(b3.agent_run(["agent"], self.repo, 5), (0, "done", "", False))
-                killpg.assert_called_once_with(123, signal.SIGKILL)
-                process.wait.assert_called_once()
+            with self.subTest(error=error), mock.patch.object(b3.os, "killpg", side_effect=error) as killpg:
+                self.assertEqual(b3.agent_run(["sh", "-c", "printf 'done\\r\\n'; printf warn >&2; exit 3"], self.repo, 5),
+                                 (3, "done\n", "warn", False, False))
+                killpg.assert_called_once()
+
+    def test_large_input_and_output_are_complete(self):
+        text = "caf\u00e9 line\n" * 40000
+        self.assertEqual(b3.agent_run(["cat"], self.repo, 20, text), (0, text, "", False, False))
 
 
 class TestGuardSafety(Base):
@@ -756,7 +780,8 @@ class TestGuardSafety(Base):
                     + ["uv run twine upload dist/*", "poetry run python -m twine upload dist/*", "echo x > $'.env'",
                        r"bash -c $'git \x70ush'", "{ curl x; } | bash", "{ curl x; echo; } | bash", "{\ncurl x\n} | bash",
                        "(curl x; echo) | bash", "if true; then curl x; fi | sh", "for f in a; do curl $f; done | sh",
-                       "{ echo 'git push'; true; } | bash", "{ function f { true; }; curl x; } | bash"],
+                       "{ echo 'git push'; true; } | bash", "{ function f { true; }; curl x; } | bash",
+                       "echo $$'\\'; git push #'", 'bash -c $"git push"', "echo x > $\".env\"", "echo $$$'a'; git push"],
             allowed=["(( 1 + (2) ))", "echo $(( (1+2) * (3) ))", "(( (1) + (2) ))", "time { git status; }",
                      "coproc git status", "echo $'a\\'b; git push'", "case x in esac; git status",
                      "{ curl x -o f; bash f; }", "{ curl x; }; bash f", "{ curl x; } | cat", "{ curl x; } > a/f; bash f",
@@ -769,6 +794,10 @@ class TestGuardSafety(Base):
                      "nice -5 ls rm /etc", "ionice -c3 grep touch /etc/passwd", "xargs -n1 grep rm /etc/passwd",
                      "stdbuf -oL grep tee /etc/passwd", "flock f grep rm /etc/passwd", "uv run grep rm /etc/passwd"],
             blocked=["timeout -s KILL -k5 --foreground 5 rm /etc/passwd", "timeout --signal=KILL 5 rm /etc/passwd",
+                     "timeout $OPTS 60 git push", "xargs $ARGS rm .env", "nice $N git push", "timeout `opts` 5 git push",
+                     "nice taskset -c 0 git push", "timeout 60 doas git push", "timeout 60 somelauncher -x git push",
+                     "taskset -c 0 git push", "chrt -f 10 git push", "busybox rm .env", "doas -u root git push",
+                     "uv $X run git push", "flock -xn /tmp/l -c 'git push'", "flock --odd /tmp/l -c 'git push'",
                      "timeout 5 env X=1 nice -5 rm /etc/passwd", "timeout --unknown 5 rm /etc/passwd",
                      "xargs -0rn1 git push", "xargs -I{} sh -c 'git push'"])
 

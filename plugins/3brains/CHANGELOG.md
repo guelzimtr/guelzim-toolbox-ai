@@ -1,11 +1,17 @@
 # Changelog
 
-## [Unreleased]
+## [0.3.0] - 2026-12-23
+
+Behaviour changes to check when upgrading:
+- `gates` exits 16 (`INCOMPLETE`) instead of 0 when no tests ran, and rejects unknown `--only` names (exit 12).
+- `guard on --allow-commit` no longer allows `git push` or creating and deleting tags.
+- `split create` refuses submodules and repositories with a separate git directory. `split clean` refuses worktrees it did not create or that hold uncollected edits.
+- An out-of-scope change prints `STATUS: SCOPE_VIOLATION` (exit 13, as before) instead of `STATUS: OK`.
+
+Changes:
 - Fixed: `b3 run` missed agent edits to files that were already modified or untracked before the run, and agent reverts of uncommitted edits, so an out-of-scope change could be reported as `OK`. Scope checks, `CHANGED_FILES` and `PARTIAL_STATE` now compare file contents as well as git status, and a rename reports both paths.
 - Safer `b3 run` for writing agents: Codex is not started if the working tree state cannot be recorded, and a finished run whose changes cannot be checked is an `ERROR`, never `OK`. An agent commit is reported (`HEAD_MOVED`, exit 13) and its files are checked. Failed runs also list changed files and scope violations.
 - `b3 run` no longer retries a transient failure automatically once the agent has changed files, so partial work is not applied twice.
-- Exit 13 now prints `STATUS: SCOPE_VIOLATION` instead of `STATUS: OK`.
-
 - State safety: a private advisory lock serializes limits, manifest, exclude and run-log updates. Atomic private writes replace regular files, and symlinked state paths, patches, exclude and probe markers are refused. The exclude entry is matched as a whole line and existing exclude modes are preserved. User-selected brief and apply-patch inputs can use symlinked parent directories; final file symlinks are refused.
 - Split is manifest-based and idempotent. Validate all slices before creation, reuse clean registered worktrees at HEAD, roll back new worktrees on failure, capture binary patches and both rename paths, and skip already-applied patches. Apply remaining patches together. Clean now refuses untracked, foreign or uncollected worktrees (exit 3), reporting ignored files separately. `--force` permits discarding uncollected edits and ignored files only for verified tracked slices. Cleanup removes missing tracked worktree registrations individually. Creation refuses submodules and separate git directories, and collection refuses new nested Git repositories.
 - agy settings: resolve existing settings symlinks, preserve modes, create unique mode-preserving backups, validate the allow/deny lists and JSON, and leave unchanged settings untouched. Dangling links and non-regular targets are refused.

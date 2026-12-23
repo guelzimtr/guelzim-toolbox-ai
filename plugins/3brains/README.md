@@ -1,4 +1,4 @@
-# 3brains plugin (v0.2.10)
+# 3brains plugin (v0.3.0)
 
 Multi-agent development orchestration for Claude Code. Antigravity plans, Codex and Claude implement (optionally in parallel git worktrees), an independent reviewer checks the result, and usage-limit failover keeps work moving when an agent runs out of quota.
 

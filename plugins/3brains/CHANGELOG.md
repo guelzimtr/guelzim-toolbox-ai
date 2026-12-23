@@ -1,5 +1,8 @@
 # Changelog
 
+## [Unreleased]
+- Documentation: the README is now a short user guide. Details moved to `docs/` (how it works, reference, safety, troubleshooting). Corrected: `--fast` and `--careful` apply to lite mode only, commands are shown in their full `/3brains:` form, and the notes on limit detection match 0.3.0.
+
 ## [0.3.0] - 2026-12-23
 
 Behaviour changes to check when upgrading:

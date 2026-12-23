@@ -7,18 +7,28 @@ Subcommands: classify, limits, run, split, gates, runlog, guard, agy-permissions
 Standard library only. No network access. Never commits, pushes or deploys.
 """
 import argparse
+import contextlib
 import datetime as dt
 import fnmatch
+import hashlib
 import json
 import os
 import re
 import shlex
 import shutil
+import signal
+import stat
+import tempfile
 import subprocess
 import sys
 import time
 import uuid
 from pathlib import Path
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
 
 UTC = dt.timezone.utc
 VERSION = "0.2.10"
@@ -77,33 +87,116 @@ def main_root(cwd=None):
     return repo_root(cwd)
 
 
+def ensure_dir(path):
+    reject_link_parents(path)
+    if path.is_symlink() or (path.exists() and not path.is_dir()):
+        raise OSError(f"unsafe directory: {path}")
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if path.is_symlink() or not path.is_dir():
+        raise OSError(f"unsafe directory: {path}")
+    return path
+
+
+def reject_link_parents(path):
+    for parent in path.absolute().parents:
+        # macOS exposes these system directories through fixed aliases.
+        if sys.platform == "darwin" and parent in (Path("/var"), Path("/tmp"), Path("/etc")):
+            continue
+        if parent.is_symlink():
+            raise OSError(f"unsafe symlinked directory: {parent}")
+
+
+def regular_path(path):
+    """Refuse symlinks and special files, including dangling links."""
+    try:
+        mode = path.lstat().st_mode
+    except FileNotFoundError:
+        return False
+    if not stat.S_ISREG(mode):
+        raise OSError(f"not a regular file: {path}")
+    return True
+
+
+def open_file(path, flags):
+    reject_link_parents(path)
+    regular_path(path)
+    fd = os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        raise OSError(f"not a regular file: {path}")
+    return fd
+
+
+def read_bytes(path):
+    with os.fdopen(open_file(path, os.O_RDONLY), "rb") as f:
+        return f.read()
+
+
+def read_input(path):
+    """User-selected input may have a symlinked parent, but not a symlinked file."""
+    return read_bytes(path.parent.resolve() / path.name)
+
+
+@contextlib.contextmanager
+def state_lock(directory):
+    fd = open_file(directory / ".lock", os.O_RDWR | os.O_CREAT)
+    try:
+        os.fchmod(fd, 0o600)
+        if fcntl is not None:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+def write_atomic(path, data, mode=0o600, validate_json=False):
+    reject_link_parents(path)
+    regular_path(path)
+    fd, name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            os.fchmod(f.fileno(), mode)
+            f.write(data)
+        if validate_json:
+            json.loads(read_bytes(Path(name)))
+        regular_path(path)
+        os.replace(name, path)
+    finally:
+        if os.path.exists(name):
+            os.unlink(name)
+
+
 def state_dir(cwd=None):
-    d = main_root(cwd) / ".3brains"
-    d.mkdir(parents=True, exist_ok=True)
+    root = main_root(cwd)
+    d = ensure_dir(root / ".3brains")
+    fd = os.open(d, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        os.chmod(d, 0o700)
-    except OSError:
-        pass
-    # keep runtime state out of git without touching tracked files
-    try:
-        p = sh(["git", "rev-parse", "--path-format=absolute", "--git-path", "info/exclude"], cwd=str(main_root(cwd)), timeout=20)
+        os.fchmod(fd, 0o700)
+    finally:
+        os.close(fd)
+    # Serialize the exclude update with other invocations, without nested locks.
+    with state_lock(d):
+        p = sh(["git", "rev-parse", "--git-path", "info/exclude"], cwd=str(root), timeout=20)
         if p.returncode == 0:
-            ex = Path(p.stdout.strip())
-            ex.parent.mkdir(parents=True, exist_ok=True)
-            txt = ex.read_text() if ex.exists() else ""
-            if ".3brains/" not in txt:
-                with open(ex, "a") as f:
-                    f.write(("" if txt.endswith("\n") or not txt else "\n") + ".3brains/\n")
-    except (OSError, subprocess.TimeoutExpired):
-        pass
+            ex = root / p.stdout.strip()
+            reject_link_parents(ex)
+            ensure_dir(ex.parent)
+            exists = regular_path(ex)
+            txt = read_bytes(ex) if exists else b""
+            if b".3brains/" not in txt.splitlines():
+                mode = stat.S_IMODE(ex.stat().st_mode) if exists else 0o600
+                write_atomic(ex, txt + (b"" if not txt or txt.endswith(b"\n") else b"\n") + b".3brains/\n", mode)
     return d
 
 
 def write_json_atomic(path, obj):
-    tmp = Path(str(path) + f".tmp{os.getpid()}")
-    tmp.write_text(json.dumps(obj, indent=2, sort_keys=True) + "\n")
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, path)
+    write_atomic(path, (json.dumps(obj, indent=2, sort_keys=True) + "\n").encode())
+
+
+def read_state_json(path, default):
+    if not regular_path(path):
+        return default
+    return json.loads(read_bytes(path))
 
 
 def read_json(path, default):
@@ -231,25 +324,29 @@ def limits_path(cwd=None):
 
 
 def limits_load(cwd=None):
-    data = read_json(limits_path(cwd), {})
+    data = read_state_json(limits_path(cwd), {})
     return data if isinstance(data, dict) else {}
 
 
 def limits_record(agent, secs, scope, raw, cwd=None):
     if secs is None:
         secs = 24 * 3600 if scope == "weekly" else 3600
-    data = limits_load(cwd)
-    data[agent] = {"until": iso(now() + dt.timedelta(seconds=secs)), "scope": scope, "raw": raw, "recorded": iso(now())}
-    write_json_atomic(limits_path(cwd), data)
+    path = limits_path(cwd)
+    with state_lock(path.parent):
+        data = read_state_json(path, {})
+        data[agent] = {"until": iso(now() + dt.timedelta(seconds=secs)), "scope": scope, "raw": raw, "recorded": iso(now())}
+        write_json_atomic(path, data)
     return data[agent]
 
 
 def limits_clear(agent, cwd=None):
-    data = limits_load(cwd)
-    if agent in data:
-        del data[agent]
-        write_json_atomic(limits_path(cwd), data)
-        return True
+    path = limits_path(cwd)
+    with state_lock(path.parent):
+        data = read_state_json(path, {})
+        if agent in data:
+            del data[agent]
+            write_json_atomic(path, data)
+            return True
     return False
 
 
@@ -267,23 +364,27 @@ def limits_state(agent, cwd=None):
 
 # ------------------------------------------------------------------- runlog
 def runlog_add(entry, cwd=None):
-    d = state_dir(cwd) / "runs"
-    d.mkdir(parents=True, exist_ok=True)
+    sd = state_dir(cwd)
     entry = dict(entry)
     entry.setdefault("ts", iso(now()))
-    with open(d / "runs.jsonl", "a") as f:
-        f.write(json.dumps(entry, sort_keys=True) + "\n")
+    with state_lock(sd):
+        d = ensure_dir(sd / "runs")
+        with os.fdopen(open_file(d / "runs.jsonl", os.O_WRONLY | os.O_CREAT | os.O_APPEND), "a") as f:
+            f.write(json.dumps(entry, sort_keys=True) + "\n")
 
 
 def runlog_summary(cwd=None):
-    p = state_dir(cwd) / "runs" / "runs.jsonl"
+    sd = state_dir(cwd)
     rows = []
-    if p.exists():
-        for line in p.read_text().splitlines():
-            try:
-                rows.append(json.loads(line))
-            except ValueError:
-                pass
+    with state_lock(sd):
+        d = ensure_dir(sd / "runs")
+        p = d / "runs.jsonl"
+        if regular_path(p):
+            for line in read_bytes(p).splitlines():
+                try:
+                    rows.append(json.loads(line))
+                except ValueError:
+                    pass
     by = {}
     for r in rows:
         k = (r.get("agent", "?"), r.get("status", "?"))
@@ -300,6 +401,96 @@ def porcelain(cwd):
         if len(line) > 3:
             out[line[3:].strip().strip('"')] = line[:2]
     return out
+
+
+def fingerprint(path):
+    """Content identity of a path: symlink target, or executable bit plus SHA-256. None if missing or not a file."""
+    try:
+        if path.is_symlink():
+            return "link:" + os.readlink(path)
+        if not path.is_file():
+            return None
+        h = hashlib.sha256()
+        with open(path, "rb") as f:
+            for chunk in iter(lambda: f.read(1 << 20), b""):
+                h.update(chunk)
+        return f"{path.stat().st_mode & 0o111:o}:{h.hexdigest()}"
+    except OSError:
+        try:
+            st = path.lstat()
+            return f"unreadable:{st.st_size}:{st.st_mtime_ns}:{st.st_ctime_ns}"
+        except OSError:
+            return "unreadable"
+
+
+def git_paths(args, cwd):
+    """NUL-separated git output as a list. Raises on failure: an unreadable state must not look like a clean one."""
+    p = subprocess.run(["git", "--no-optional-locks", *args], cwd=cwd, capture_output=True, timeout=60)
+    if p.returncode != 0:
+        raise RuntimeError(f"git {args[0]} failed: {os.fsdecode(p.stderr).strip()[:300]}")
+    return os.fsdecode(p.stdout).split("\0")
+
+
+def dirty_snapshot(cwd):
+    """Map each dirty path (relative to the repo root) to (git status, content fingerprint).
+
+    Status codes alone cannot show an edit to a file that was already dirty.
+    """
+    root = repo_root(cwd)
+    out, items = {}, iter(git_paths(["status", "--porcelain", "-z", "--untracked-files=all"], cwd))
+    for item in items:
+        if len(item) <= 3:
+            continue
+        paths = [item[3:]]
+        if "R" in item[:2] or "C" in item[:2]:
+            paths.append(next(items, ""))  # -z puts the original path in its own field
+        for rel in filter(None, paths):
+            out[rel] = (item[:2], fingerprint(root / rel))
+    return out
+
+
+def changed_paths(before, after):
+    """Paths that differ between snapshots, including dirty files that became clean (reverted edits)."""
+    return sorted(p for p in set(before) | set(after) if before.get(p) != after.get(p))
+
+
+EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+SNAPSHOT_ERRORS = (RuntimeError, OSError, subprocess.TimeoutExpired)
+
+
+class WriteCheck:
+    """Records the working tree and HEAD before a writing agent runs, and reports what changed since."""
+
+    def __init__(self, cwd, scope):
+        self.cwd, self.scope = cwd, scope
+        self.head, self.before = self._head(), dirty_snapshot(cwd)
+
+    def _head(self):
+        # empty for a repository without commits
+        return sh(["git", "rev-parse", "--verify", "-q", "HEAD"], cwd=self.cwd, timeout=20).stdout.strip()
+
+    def changed(self):
+        """(changed paths, HEAD move or ""). A commit made during the run cannot hide its files."""
+        paths, head, moved = set(changed_paths(self.before, dirty_snapshot(self.cwd))), self._head(), ""
+        if head != self.head:
+            moved = f"{self.head or 'none'} -> {head or 'none'}"
+            paths |= set(filter(None, git_paths(["diff", "--name-only", "--no-renames", "-z",
+                                                 self.head or EMPTY_TREE, head or EMPTY_TREE], str(repo_root(self.cwd)))))
+        return sorted(paths), moved
+
+    def report(self):
+        """Return (fields, ok, changed count). ok is None when the check itself could not be done."""
+        try:
+            paths, moved = self.changed()
+        except SNAPSHOT_ERRORS as e:
+            return [("SCOPE_CHECK", f"UNVERIFIED: {e}")], None, None
+        fields = [("CHANGED_FILES", json.dumps(paths))]
+        bad = [p for p in paths if self.scope and not in_scope(p, self.scope)]
+        if bad:
+            fields.append(("SCOPE_VIOLATION", json.dumps(bad)))
+        if moved:
+            fields.append(("HEAD_MOVED", moved))
+        return fields, not (bad or moved), len(paths)
 
 
 def in_scope(path, patterns):
@@ -330,6 +521,85 @@ def emit(fields, body=None):
         print(body)
 
 
+def agy_brief(brief):
+    commands = ", ".join(rule[len("command("):-1] for rule in AGY_ALLOW)
+    return ("This is a headless run. Any shell command not on the allow list ends the run with no output. "
+            f"Allowed commands: {commands}. Prefer built-in file viewing tools. "
+            "No pipes, redirects or chaining. Do not create or edit files. Print the full result in the reply.\n\n"
+            + brief)
+
+
+def is_plan_pointer(text):
+    t = text.strip()
+    if len(t) >= 400 or len(t.splitlines()) > 3 or STRUCT_RE.search(t):
+        return False
+    plan_file = r"[\w./-]*plan[\w./-]*\.(?:md|txt|rst)"
+    if re.fullmatch(rf"(?i)(?:plan\s*:\s*)?`?{plan_file}`?\.?", t):
+        return True
+    if not re.search(rf"(?i){plan_file}|\bplan\b.*\.(?:md|txt|rst)\b", t, re.S):
+        return False
+    return bool(re.search(r"(?i)\b(?:created|wrote|written|saved|stored|generated|drafted)\b.*\bplan\b"
+                          r"|\b(?:see|read|refer to|find|available|located|is in|is at|can be found)\b", t, re.S))
+
+
+def agent_run(cmd, cwd, timeout, stdin=None):
+    p, pending = None, None
+    killed, cleaning = False, False
+
+    def kill_group():
+        nonlocal killed
+        if p is not None and not killed:
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+            killed = True
+
+    def interrupted(signum, frame):
+        nonlocal pending
+        if p is None or cleaning:
+            pending = signum  # finish spawning or reaping the process first
+        else:
+            kill_group()
+            raise SystemExit(128 + signum)
+
+    handlers = {}
+    try:
+        for sig in (signal.SIGTERM, signal.SIGHUP):
+            handlers[sig] = signal.signal(sig, interrupted)
+        try:
+            p = subprocess.Popen(cmd, cwd=cwd, stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                 encoding="utf-8", errors="replace", start_new_session=True)
+            if pending is not None:
+                raise SystemExit(128 + pending)
+            out, err = p.communicate(stdin, timeout=timeout)
+            return p.returncode, out, err, False
+        except subprocess.TimeoutExpired:
+            pass
+        finally:
+            kill_group()
+        out, err = p.communicate()
+        return 124, out, err, True
+    finally:
+        cleaning = True
+        try:
+            if p is not None:
+                p.wait()
+                for stream in (p.stdin, p.stdout, p.stderr):
+                    if stream is not None:
+                        stream.close()
+        finally:
+            for sig, handler in handlers.items():
+                signal.signal(sig, handler)
+        if pending is not None:
+            raise SystemExit(128 + pending)
+
+
+def progress(message):
+    print(f"[b3] {message}", file=sys.stderr, flush=True)
+
+
 def build_cmd(agent, mode, effort, brief_text):
     if agent == "codex":
         sandbox = "read-only" if mode == "review" else "workspace-write"
@@ -338,7 +608,7 @@ def build_cmd(agent, mode, effort, brief_text):
             cmd += ["-m", os.environ["CODEX_MODEL"]]
         cmd += ["-c", f'model_reasoning_effort="{effort}"', "-"]
         return cmd, brief_text
-    cmd = ["agy", "--mode", "plan", "-p", brief_text]
+    cmd = ["agy", "--mode", "plan", "-p", agy_brief(brief_text)]
     extra = os.environ.get("B3_AGY_EXTRA_ARGS")
     if extra:
         cmd += shlex.split(extra)
@@ -348,8 +618,9 @@ def build_cmd(agent, mode, effort, brief_text):
 def cmd_run(a):
     agent, mode, effort = a.agent, a.mode, a.effort
     workdir = str(Path(a.workdir or os.getcwd()).resolve())
-    brief_text = Path(a.brief).read_text()
+    brief_text = read_input(Path(a.brief)).decode()
     run_id = time.strftime("%Y%m%dT%H%M%S") + "-" + uuid.uuid4().hex[:6]
+    progress("checking brief, limits and runtime state")
     hits = detect_leaks(brief_text)
     if hits:
         emit([("STATUS", "REFUSED"), ("AGENT", agent), ("REASON", "brief appears to contain credentials: " + ",".join(hits))])
@@ -363,46 +634,69 @@ def cmd_run(a):
     base = (CODEX_TIMEOUT if agent == "codex" else AGY_TIMEOUT)[effort]
     timeout = a.timeout or int(base * scale)
     writes = agent == "codex" and mode in ("implement", "remediate")
-    before = porcelain(workdir) if writes else {}
+    check = None
+    if writes:
+        try:
+            check = WriteCheck(workdir, [s for s in a.files.split(",") if s.strip()])
+        except SNAPSHOT_ERRORS as e:
+            emit([("STATUS", "ERROR"), ("AGENT", agent), ("RAW", f"cannot record the working tree state: {e}"),
+                  ("NOTE", "agent not invoked: its changes could not have been checked")])
+            runlog_add({"agent": agent, "mode": mode, "effort": effort, "status": "ERROR", "id": run_id}, workdir)
+            return EXIT_ERROR
+    sd = state_dir(workdir)
+    runs = ensure_dir(sd / "runs")
+    regular_path(runs / "runs.jsonl")
+    progress("working tree state recorded" if check else "run state recorded")
     cmd, stdin = build_cmd(agent, mode, effort, brief_text)
+    sandbox = cmd[3] if agent == "codex" else "none (agy permissions)"
+    progress(f"starting {agent}: mode={mode if agent == 'codex' else 'plan'}, sandbox={sandbox}, timeout={timeout}s")
     retry_delay = float(os.environ.get("B3_RETRY_DELAY", "30"))
     started = time.time()
-    verdict, last = None, None
+    verdict, last, retry_note = None, None, []
     for attempt in range(2):
         timed_out = False
         try:
-            p = subprocess.run(cmd, input=stdin, cwd=workdir, capture_output=True, text=True, timeout=timeout)
-            code, out, err = p.returncode, p.stdout, p.stderr
+            code, out, err, timed_out = agent_run(cmd, workdir, timeout, stdin)
         except FileNotFoundError:
             emit([("STATUS", "ERROR"), ("AGENT", agent), ("EXIT", "127"), ("RAW", f"{cmd[0]} not found on PATH")])
             runlog_add({"agent": agent, "mode": mode, "effort": effort, "status": "ERROR", "id": run_id}, workdir)
             return EXIT_ERROR
-        except subprocess.TimeoutExpired as e:
-            timed_out, code = True, 124
-            out = (e.stdout or b"").decode() if isinstance(e.stdout, bytes) else (e.stdout or "")
-            err = (e.stderr or b"").decode() if isinstance(e.stderr, bytes) else (e.stderr or "")
         last = (code, out, err, timed_out)
         verdict = classify(err + "\n" + out, code, timed_out)
         if verdict["kind"] != "TRANSIENT" or attempt == 1:
             break
+        if check:
+            # a second run on top of partial edits could apply the same work twice
+            try:
+                touched = any(check.changed())
+            except SNAPSHOT_ERRORS:
+                touched = True
+            if touched:
+                retry_note = [("NOTE", "not retried: the agent may have left partial edits; review them before re-running")]
+                break
         time.sleep(retry_delay)
     code, out, err, timed_out = last
     dur = round(time.time() - started, 1)
     sd = state_dir(workdir)
-    (sd / "runs").mkdir(exist_ok=True)
-    outfile = sd / "runs" / f"{run_id}.out"
-    outfile.write_text(out + ("\n[stderr]\n" + err if err else ""))
-    os.chmod(outfile, 0o600)
+    outfile = ensure_dir(sd / "runs") / f"{run_id}.out"
+    with os.fdopen(open_file(outfile, os.O_WRONLY | os.O_CREAT | os.O_EXCL), "w", encoding="utf-8") as f:
+        f.write(out + ("\n[stderr]\n" + err if err else ""))
+    progress("checking result and working tree changes")
     kind = verdict["kind"]
-    if kind == "TRANSIENT" and verdict["rate_limited"]:
+    if kind == "TRANSIENT" and verdict["rate_limited"] and not retry_note:
         kind = "LIMIT"  # repeated rate limiting is treated as a limit
     entry = {"id": run_id, "agent": agent, "mode": mode, "effort": effort, "duration_s": dur, "exit": code}
+    wfields, wok, wcount = check.report() if check else ([], True, None)
+    if wcount is not None:
+        entry["files_changed"] = wcount
+    if wok is False:
+        entry["scope_violation"] = True
     perm_line = next((l.strip()[:300] for l in (err + "\n" + out).splitlines() if PERM_RE.search(l)), "")
     if perm_line and not out.strip():
         fix = (f'python3 "{Path(__file__).resolve()}" agy-permissions apply' if agent == "agy"
                else "grant the agent the permission it needs, then re-run once")
         emit([("STATUS", "PERMISSION_DENIED"), ("AGENT", agent), ("EXIT", code), ("RAW", perm_line), ("FIX", fix),
-              ("NOTE", "do not retry with the same settings; failover does not apply (not a usage limit)")])
+              ("NOTE", "do not retry with the same settings; failover does not apply (not a usage limit)")] + wfields)
         runlog_add({**entry, "status": "PERMISSION_DENIED"}, workdir)
         return EXIT_PERMISSION
     if code == 0 and not timed_out and not out.strip() and (agent == "agy" or mode == "review"):
@@ -411,40 +705,36 @@ def cmd_run(a):
               ("NOTE", "agent exited 0 but produced no output; treated as a failure, not a result")])
         runlog_add({**entry, "status": "EMPTY_OUTPUT"}, workdir)
         return EXIT_ERROR
-    if code == 0 and not timed_out and agent == "agy" and is_preamble_only(out):
-        emit([("STATUS", "PREAMBLE_ONLY"), ("AGENT", agent), ("EXIT", code), ("RAW", out.strip()[:300]),
-              ("NOTE", "agent printed only an announcement and no result; treated as a failure, not a plan. "
+    if code == 0 and not timed_out and agent == "agy" and (is_preamble_only(out) or is_plan_pointer(out)):
+        status = "PREAMBLE_ONLY" if is_preamble_only(out) else "NO_PLAN_BODY"
+        emit([("STATUS", status), ("AGENT", agent), ("EXIT", code), ("RAW", out.strip()[:300]),
+              ("NOTE", "agent printed only an announcement or plan file reference without a plan body. "
                        "Retry once; if it repeats, fail over to another planner")])
-        runlog_add({**entry, "status": "PREAMBLE_ONLY"}, workdir)
+        runlog_add({**entry, "status": status}, workdir)
         return EXIT_ERROR
     if kind == "LIMIT":
         rec = limits_record(agent, verdict["reset_seconds"], verdict["scope"], verdict["raw"], workdir)
         fields = [("STATUS", "LIMIT_REACHED"), ("AGENT", agent), ("SCOPE", rec["scope"]), ("RESET_AT", rec["until"]),
                   ("RAW", verdict["raw"])]
-        if writes:
-            fields.append(("PARTIAL_STATE", json.dumps(sorted(set(porcelain(workdir)) - set(before)))))
-        emit(fields)
+        # on a limit the changed files are the partial state handed to the substitute
+        emit(fields + [("PARTIAL_STATE" if k == "CHANGED_FILES" else k, v) for k, v in wfields])
         runlog_add({**entry, "status": "LIMIT"}, workdir)
         return EXIT_LIMIT
     if kind in ("TRANSIENT", "ERROR"):
         tail = (err or out)[-1500:]
         emit([("STATUS", "TRANSIENT_FAILED" if kind == "TRANSIENT" else "ERROR"), ("AGENT", agent), ("EXIT", code),
-              ("RAW", verdict["raw"] or tail.strip().splitlines()[-1] if tail.strip() else "")], tail)
+              ("RAW", verdict["raw"] or tail.strip().splitlines()[-1] if tail.strip() else "")] + retry_note + wfields, tail)
         runlog_add({**entry, "status": kind}, workdir)
         return EXIT_TRANSIENT if kind == "TRANSIENT" else EXIT_ERROR
     limits_clear(agent, workdir)
-    fields = [("STATUS", "OK"), ("AGENT", agent), ("MODE", mode), ("EFFORT", effort), ("DURATION_S", dur), ("OUTPUT_FILE", str(outfile))]
-    exit_code = EXIT_OK
-    if writes:
-        after = porcelain(workdir)
-        changed = sorted(p for p in after if p not in before or after[p] != before[p])
-        scope = [s for s in (a.files or "").split(",") if s.strip()]
-        violations = [p for p in changed if not in_scope(p, scope)] if scope else []
-        fields += [("CHANGED_FILES", json.dumps(changed))]
-        if violations:
-            fields += [("SCOPE_VIOLATION", json.dumps(violations))]
-            exit_code = EXIT_SCOPE
-        entry["files_changed"] = len(changed)
+    if wok is None:
+        emit([("STATUS", "ERROR"), ("AGENT", agent), ("EXIT", code), ("OUTPUT_FILE", str(outfile)),
+              ("NOTE", "agent finished but its changes could not be checked; inspect the working tree, do not re-run blindly")] + wfields)
+        runlog_add({**entry, "status": "SCOPE_UNVERIFIED"}, workdir)
+        return EXIT_ERROR
+    fields = [("STATUS", "OK" if wok else "SCOPE_VIOLATION"), ("AGENT", agent), ("MODE", mode), ("EFFORT", effort), ("DURATION_S", dur), ("OUTPUT_FILE", str(outfile))]
+    fields += wfields
+    exit_code = EXIT_OK if wok else EXIT_SCOPE
     if writes:
         # implementation transcripts are long and rarely needed: keep only the tail in context
         cap = int(os.environ.get("B3_MAX_OUT_IMPLEMENT", "3000"))
@@ -462,72 +752,252 @@ def wt_path(root, slice_name):
     return root.parent / f"{root.name}-wt-{slice_name}"
 
 
+def validate_slice(name):
+    if not name or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", name) or ".." in name:
+        raise ValueError(f"invalid slice name: {name}")
+
+
+def split_manifest(path, root):
+    data = read_state_json(path, {})
+    if not isinstance(data, dict):
+        raise ValueError("invalid worktree manifest")
+    for name, entry in data.items():
+        validate_slice(name)
+        if (not isinstance(entry, dict) or entry.get("path") != str(wt_path(root, name))
+                or not isinstance(entry.get("head"), str)
+                or not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", entry["head"])
+                or "collected" not in entry
+                or (entry["collected"] is not None and (not isinstance(entry["collected"], str)
+                    or not re.fullmatch(r"[0-9a-f]{64}", entry["collected"])))):
+            raise ValueError(f"invalid worktree manifest entry: {name}")
+    return data
+
+
+def git_bytes(args, cwd, input_bytes=None, check=True):
+    p = subprocess.run(["git", *args], cwd=cwd, input=input_bytes, capture_output=True, timeout=120)
+    if check and p.returncode:
+        raise RuntimeError(f"git {args[0]} failed: {os.fsdecode(p.stderr).strip()}")
+    return p
+
+
+def registered_worktrees(root):
+    return {Path(item[9:]) for item in git_paths(["worktree", "list", "--porcelain", "-z"], root)
+            if item.startswith("worktree ")}
+
+
+def verified_worktree(root, path, registered):
+    return (path in registered and not path.is_symlink() and path.is_dir()
+            and repo_root(path) == path and main_root(path) == root)
+
+
+def worktree_head(path):
+    return sh(["git", "rev-parse", "HEAD"], cwd=path, check=True).stdout.strip()
+
+
+def collected_patch(path, head):
+    return git_bytes(["diff", "--cached", "--binary", "--no-renames", "--no-color", "--no-ext-diff",
+                      "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/", head, "--"], path).stdout
+
+
+def worktree_digest(path, head):
+    state = [worktree_head(path), dirty_snapshot(path)]
+    digest = hashlib.sha256(json.dumps(state, sort_keys=True).encode())
+    digest.update(collected_patch(path, head))
+    return digest.hexdigest()
+
+
+def split_conflict(reason):
+    print(json.dumps({"status": "CONFLICT", "error": reason}))
+    return EXIT_CONFLICT
+
+
+def split_create(a, root, manifest, mf, registered):
+    if not a.slices or len(set(a.slices)) != len(a.slices):
+        raise ValueError("create requires at least one slice and no duplicates")
+    head = worktree_head(root)
+    dirty = sorted(dirty_snapshot(root))
+    res, reused = {}, []
+    for name in a.slices:
+        path = wt_path(root, name)
+        res[name] = str(path)
+        if name in manifest:
+            if (not verified_worktree(root, path, registered) or manifest[name]["head"] != head
+                    or worktree_head(path) != head or dirty_snapshot(path)):
+                return split_conflict(f"tracked worktree is dirty, stale or missing: {path}")
+            reused.append(name)
+        elif path.exists() or path.is_symlink() or path in registered:
+            return split_conflict(f"untracked worktree path already exists: {path}")
+    created = []
+    try:
+        for name in a.slices:
+            if name in reused:
+                continue
+            path = wt_path(root, name)
+            created.append(path)
+            sh(["git", "worktree", "add", "--detach", str(path), head], cwd=root, check=True)
+            manifest[name] = {"path": str(path), "head": head, "collected": None}
+        if created:
+            write_json_atomic(mf, manifest)
+    except (OSError, RuntimeError, subprocess.TimeoutExpired):
+        registered = registered_worktrees(root)
+        for path in reversed(created):
+            if verified_worktree(root, path, registered):
+                sh(["git", "worktree", "remove", "--force", str(path)], cwd=root)
+        raise
+    print(json.dumps({"worktrees": res, "reused": reused, "main_dirty": dirty,
+                      "warning": "worktrees start from HEAD; uncommitted changes in main are not included" if dirty else ""}, indent=2))
+    return EXIT_OK
+
+
+def split_collect(a, root, manifest, mf, registered):
+    name = a.slice
+    path = wt_path(root, name)
+    if name not in manifest or not verified_worktree(root, path, registered):
+        raise ValueError(f"no tracked worktree for slice {name}")
+    head = manifest[name]["head"]
+    pf = ensure_dir(mf.parent / "patches") / f"{name}.patch"
+    regular_path(pf)
+    sh(["git", "add", "-A"], cwd=path, check=True)
+    patch = collected_patch(path, head)
+    modes = git_paths(["diff", "--cached", "--raw", "--no-renames", "-z", head, "--"], path)
+    names = []
+    for metadata, filename in zip(modes[::2], modes[1::2]):
+        old_mode, new_mode = metadata.split()[:2]
+        if old_mode != ":160000" and new_mode == "160000":
+            raise ValueError(f"cannot collect nested git repository: {filename}")
+        names.append(filename)
+    digest = worktree_digest(path, head)
+    if (patch != collected_patch(path, head) or any(status[1] != " " for status, _ in dirty_snapshot(path).values())):
+        raise ValueError(f"worktree changed during collect: {name}; collect again")
+    write_atomic(pf, patch)
+    manifest[name]["collected"] = digest
+    write_json_atomic(mf, manifest)
+    violations = [n for n in names if a.files and not in_scope(n, a.files)]
+    print(json.dumps({"slice": name, "files": names, "violations": violations, "patch": str(pf)}, indent=2))
+    return EXIT_SCOPE if violations else EXIT_OK
+
+
+def patch_paths(patch, root):
+    paths = set()
+    # Git versions may report only the destination of a rename. Reverse numstat
+    # supplies the source as well. Handle NUL-delimited rename pairs if present.
+    for direction in ([], ["--reverse"]):
+        out = git_bytes(["apply", *direction, "--numstat", "-z"], root, patch).stdout
+        fields = iter(out.split(b"\0"))
+        for field in fields:
+            if not field:
+                continue
+            name = field.split(b"\t", 2)[2]
+            names = [name] if name else [next(fields), next(fields)]
+            paths.update(os.fsdecode(n) for n in names)
+    return paths
+
+
+def split_apply(a, root):
+    seen, overlap, patches = set(), set(), []
+    for name in a.patches:
+        patch = read_input(Path(name))
+        if not patch:
+            continue
+        try:
+            paths = patch_paths(patch, root)
+        except (RuntimeError, ValueError, IndexError, StopIteration) as e:
+            return split_conflict(str(e))
+        overlap.update(seen & paths)
+        seen.update(paths)
+        patches.append((name, patch))
+    if overlap:
+        print(json.dumps({"status": "CONFLICT", "reason": "patches touch the same files", "files": sorted(overlap)}))
+        return EXIT_CONFLICT
+    remaining, skipped = [], []
+    for name, patch in patches:
+        if (git_bytes(["apply", "--check"], root, patch, check=False).returncode
+                and not git_bytes(["apply", "--reverse", "--check"], root, patch, check=False).returncode):
+            skipped.append(name)
+        else:
+            remaining.append((name, patch))
+    if remaining:
+        combined = b"".join(patch if patch.endswith(b"\n") else patch + b"\n" for _, patch in remaining)
+        result = git_bytes(["apply", "--check"], root, combined, check=False)
+        if result.returncode:
+            return split_conflict(os.fsdecode(result.stderr).strip())
+        result = git_bytes(["apply"], root, combined, check=False)
+        if result.returncode:
+            return split_conflict(os.fsdecode(result.stderr).strip())
+    print(json.dumps({"status": "ALREADY_APPLIED" if not remaining else "APPLIED",
+                      "patches": [name for name, _ in remaining], "skipped": skipped}))
+    return EXIT_OK
+
+
+def split_clean(a, root, manifest, mf, registered):
+    names = list(dict.fromkeys(a.slices or manifest))
+    for name in names:
+        validate_slice(name)
+        path = wt_path(root, name)
+        if name not in manifest:
+            if path.exists() or path.is_symlink() or path in registered:
+                print(f"refusing untracked worktree: {path}", file=sys.stderr)
+                return EXIT_REFUSED
+            continue
+        if not path.exists() and not path.is_symlink():
+            continue
+        if not verified_worktree(root, path, registered):
+            print(f"refusing unsafe or foreign worktree: {path}", file=sys.stderr)
+            return EXIT_REFUSED
+        entry = manifest[name]
+        if not a.force:
+            ignored = [item[3:] for item in git_paths(
+                ["status", "--porcelain", "-z", "--ignored", "--untracked-files=all"], path)
+                if item.startswith("!! ")]
+            changed = worktree_head(path) != entry["head"] or dirty_snapshot(path)
+            if ignored:
+                print(f"refusing worktree with ignored files: {name} ({path}): {json.dumps(ignored[:5])}",
+                      file=sys.stderr)
+            uncollected = changed and entry["collected"] != worktree_digest(path, entry["head"])
+            if uncollected:
+                print(f"refusing worktree with uncollected edits: {name} ({path})", file=sys.stderr)
+            if ignored or uncollected:
+                return EXIT_REFUSED
+    removed = []
+    for name in names:
+        if name not in manifest:
+            continue
+        path = wt_path(root, name)
+        if path.exists() or path.is_symlink():
+            if not verified_worktree(root, path, registered):
+                print(f"refusing unsafe or foreign worktree: {path}", file=sys.stderr)
+                return EXIT_REFUSED
+        if path in registered:
+            sh(["git", "worktree", "remove", "--force", str(path)], cwd=root, check=True)
+        del manifest[name]
+        write_json_atomic(mf, manifest)
+        removed.append(name)
+    print(json.dumps({"status": "CLEANED", "slices": removed}))
+    return EXIT_OK
+
+
 def cmd_split(a):
     root = main_root()
+    for name in ([a.slice] if a.action == "collect" else a.slices):
+        validate_slice(name)
     if a.action == "create":
-        dirty = sorted(porcelain(str(root)))
-        res = {}
-        for s in a.slices:
-            if not re.fullmatch(r"[A-Za-z0-9._-]+", s):
-                print(f"invalid slice name: {s}", file=sys.stderr)
-                return EXIT_ERROR
-            p = wt_path(root, s)
-            if p.exists():
-                print(f"worktree already exists: {p}", file=sys.stderr)
-                return EXIT_ERROR
-            sh(["git", "worktree", "add", "--detach", str(p), "HEAD"], cwd=str(root), check=True)
-            res[s] = str(p)
-        print(json.dumps({"worktrees": res, "main_dirty": dirty,
-                          "warning": "worktrees start from HEAD; uncommitted changes in main are not included" if dirty else ""}, indent=2))
-        return EXIT_OK
-    if a.action == "collect":
-        p = wt_path(root, a.slice)
-        if not p.exists():
-            print(f"no worktree for slice {a.slice}", file=sys.stderr)
-            return EXIT_ERROR
-        sh(["git", "add", "-A"], cwd=str(p), check=True)
-        names = [n for n in sh(["git", "diff", "--cached", "--name-only", "HEAD"], cwd=str(p), check=True).stdout.splitlines() if n]
-        patch = sh(["git", "diff", "--cached", "--binary", "HEAD"], cwd=str(p), check=True).stdout
-        sd = state_dir() / "patches"
-        sd.mkdir(exist_ok=True)
-        pf = sd / f"{a.slice}.patch"
-        pf.write_text(patch)
-        scope = a.files or []
-        violations = [n for n in names if scope and not in_scope(n, scope)]
-        print(json.dumps({"slice": a.slice, "files": names, "violations": violations, "patch": str(pf)}, indent=2))
-        return EXIT_SCOPE if violations else EXIT_OK
-    if a.action == "apply":
-        sets = {}
-        for pf in a.patches:
-            out = sh(["git", "apply", "--numstat", pf], cwd=str(root), check=True).stdout
-            sets[pf] = {ln.split("\t")[-1] for ln in out.splitlines() if ln.strip()}
-        seen, overlap = {}, []
-        for pf, fs in sets.items():
-            for f in fs:
-                if f in seen:
-                    overlap.append(f)
-                seen[f] = pf
-        if overlap:
-            print(json.dumps({"status": "CONFLICT", "reason": "patches touch the same files", "files": sorted(set(overlap))}))
-            return EXIT_CONFLICT
-        for pf in a.patches:
-            c = sh(["git", "apply", "--check", pf], cwd=str(root))
-            if c.returncode != 0:
-                print(json.dumps({"status": "CONFLICT", "patch": pf, "error": c.stderr.strip()}))
-                return EXIT_CONFLICT
-        for pf in a.patches:
-            sh(["git", "apply", pf], cwd=str(root), check=True)
-        print(json.dumps({"status": "APPLIED", "patches": a.patches}))
-        return EXIT_OK
-    if a.action == "clean":
-        names = a.slices or [p.name.split("-wt-", 1)[1] for p in root.parent.glob(f"{root.name}-wt-*")]
-        for s in names:
-            p = wt_path(root, s)
-            if p.exists():
-                sh(["git", "worktree", "remove", "--force", str(p)], cwd=str(root))
-        sh(["git", "worktree", "prune"], cwd=str(root))
-        print(json.dumps({"status": "CLEANED", "slices": names}))
-        return EXIT_OK
+        common = sh(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"], check=True).stdout.strip()
+        main = git_paths(["worktree", "list", "--porcelain", "-z"], os.getcwd())[0]
+        if Path(common) != root / ".git" or main != f"worktree {root}":
+            raise ValueError("split create requires a main worktree with its own .git directory (no separate git dir or submodule)")
+    sd = state_dir(root)
+    with state_lock(sd):
+        if a.action == "apply":
+            return split_apply(a, root)
+        mf = sd / "worktrees.json"
+        manifest = split_manifest(mf, root)
+        registered = registered_worktrees(root)
+        if a.action == "create":
+            return split_create(a, root, manifest, mf, registered)
+        if a.action == "collect":
+            return split_collect(a, root, manifest, mf, registered)
+        if a.action == "clean":
+            return split_clean(a, root, manifest, mf, registered)
     return EXIT_ERROR
 
 
@@ -633,20 +1103,21 @@ def _has_module(name):
 
 # --------------------------------------------------------------------- guard
 def cmd_guard(a):
-    path = state_dir() / "guard.json"
-    if a.action == "on":
-        roots = [str(Path(r).resolve()) for r in (a.write_root or [])] or [str(main_root())]
-        cfg = {"expires": iso(now() + dt.timedelta(minutes=a.ttl_min)), "allow_commit": bool(a.allow_commit), "write_roots": roots}
-        write_json_atomic(path, cfg)
-        print(json.dumps(cfg))
-    elif a.action == "off":
-        if path.exists():
-            path.unlink()
-        print(json.dumps({"guard": "off"}))
-    else:
-        print(json.dumps(read_json(path, {"guard": "off"})))
+    sd = state_dir()
+    path = sd / "guard.json"
+    with state_lock(sd):
+        if a.action == "on":
+            roots = [str(Path(r).resolve()) for r in (a.write_root or [])] or [str(main_root())]
+            cfg = {"expires": iso(now() + dt.timedelta(minutes=a.ttl_min)), "allow_commit": bool(a.allow_commit), "write_roots": roots}
+            write_json_atomic(path, cfg)
+            print(json.dumps(cfg))
+        elif a.action == "off":
+            if path.exists() or path.is_symlink():
+                path.unlink()
+            print(json.dumps({"guard": "off"}))
+        else:
+            print(json.dumps(read_state_json(path, {"guard": "off"})))
     return 0
-
 
 
 # ------------------------------------------------------------ agy permissions
@@ -668,19 +1139,25 @@ def agy_settings_path():
     return Path(env) if env else Path.home() / ".gemini" / "antigravity-cli" / "settings.json"
 
 
+def agy_target(path):
+    path = path.resolve(strict=path.is_symlink())
+    regular_path(path)
+    return path
+
+
 def agy_load(path):
-    """Return (data, error). A missing or empty file is an empty dict; invalid JSON is an error."""
-    if not path.exists():
-        return {}, None
-    text = path.read_text()
-    if not text.strip():
-        return {}, None
+    """Return (data, error). A missing or empty regular file is an empty dict."""
     try:
-        data = json.loads(text)
-    except ValueError as e:
-        return None, f"{path} is not valid JSON ({e})"
+        path = agy_target(path)
+        text = read_bytes(path).decode() if regular_path(path) else ""
+        data = json.loads(text) if text.strip() else {}
+    except (OSError, ValueError, RuntimeError) as e:
+        return None, f"cannot read settings {path}: {e}"
     if not isinstance(data, dict) or not isinstance(data.get("permissions", {}), dict):
         return None, f"{path} has an unexpected structure"
+    perms = data.get("permissions", {})
+    if any(not isinstance(perms.get(key, []), list) for key in ("allow", "deny")):
+        return None, f"{path} permissions.allow and permissions.deny must be lists"
     return data, None
 
 
@@ -694,61 +1171,73 @@ def agy_missing(data, with_deny=False, with_readers=False):
 
 
 def cmd_agy_permissions(a):
-    path = agy_settings_path()
-    data, err = agy_load(path)
-    if err:
-        print(err + "; not touching it", file=sys.stderr)
-        return EXIT_ERROR
-    miss_allow, miss_deny = agy_missing(data, a.with_deny, a.with_readers)
-    if a.action == "print":
-        print(json.dumps({"permissions": {"allow": AGY_ALLOW + (AGY_READERS if a.with_readers else []), **({"deny": AGY_DENY} if a.with_deny else {})}}, indent=2))
+    lock = state_lock(state_dir()) if a.action == "apply" else contextlib.nullcontext()
+    with lock:
+        path = agy_settings_path()
+        data, err = agy_load(path)
+        if err:
+            print(err + "; not touching it", file=sys.stderr)
+            return EXIT_ERROR
+        miss_allow, miss_deny = agy_missing(data, a.with_deny, a.with_readers)
+        if a.action == "print":
+            print(json.dumps({"permissions": {"allow": AGY_ALLOW + (AGY_READERS if a.with_readers else []), **({"deny": AGY_DENY} if a.with_deny else {})}}, indent=2))
+            return 0
+        if a.action == "check":
+            print(json.dumps({"settings": str(path), "missing_allow": miss_allow, "missing_deny": miss_deny}, indent=2))
+            return 1 if (miss_allow or miss_deny) else 0
+        if not (miss_allow or miss_deny):
+            print(json.dumps({"status": "unchanged", "settings": str(path)}))
+            return 0
+        perms = data.setdefault("permissions", {})
+        perms.setdefault("allow", []).extend(miss_allow)
+        if miss_deny:
+            perms.setdefault("deny", []).extend(miss_deny)
+        target = agy_target(path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        backup = None
+        mode = 0o600
+        if regular_path(target):
+            mode = stat.S_IMODE(target.stat().st_mode)
+            original = read_bytes(target)
+            fd, name = tempfile.mkstemp(dir=str(target.parent), prefix=f"{target.name}.bak.")
+            backup = Path(name)
+            try:
+                with os.fdopen(fd, "wb") as f:
+                    os.fchmod(f.fileno(), mode)
+                    f.write(original)
+            except BaseException:
+                backup.unlink()
+                raise
+        write_atomic(target, (json.dumps(data, indent=2) + "\n").encode(), mode, validate_json=True)
+        print(json.dumps({"status": "updated", "settings": str(path), "backup": str(backup) if backup else None,
+                          "added_allow": miss_allow, "added_deny": miss_deny}, indent=2))
         return 0
-    if a.action == "check":
-        print(json.dumps({"settings": str(path), "missing_allow": miss_allow, "missing_deny": miss_deny}, indent=2))
-        return 1 if (miss_allow or miss_deny) else 0
-    if not (miss_allow or miss_deny):
-        print(json.dumps({"status": "unchanged", "settings": str(path)}))
-        return 0
-    perms = data.setdefault("permissions", {})
-    perms.setdefault("allow", []).extend(miss_allow)
-    if miss_deny:
-        perms.setdefault("deny", []).extend(miss_deny)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    backup = None
-    if path.exists():
-        backup = path.with_name(f"settings.json.bak.{int(time.time())}")
-        shutil.copy2(path, backup)
-    tmp = path.with_name("settings.json.tmp")
-    tmp.write_text(json.dumps(data, indent=2) + "\n")
-    json.loads(tmp.read_text())  # validate before replacing
-    os.replace(tmp, path)
-    print(json.dumps({"status": "updated", "settings": str(path), "backup": str(backup) if backup else None,
-                      "added_allow": miss_allow, "added_deny": miss_deny}, indent=2))
-    return 0
 
 
 def agy_probe(cwd):
-    """Headless agy call; returns (PASS|WARN|FAIL, detail). Retries once when the reply is inconclusive."""
+    """Headless probe; retry once when the actual answer is inconclusive."""
+    expected = sh(["git", "rev-parse", "--is-inside-work-tree"], cwd=cwd, timeout=20).stdout.strip() or "false"
     detail = ""
     for _ in range(2):
         try:
-            pr = subprocess.run(["agy", "--mode", "plan", "-p",
-                                 "Run `git rev-parse --is-inside-work-tree` and reply with its output only."],
-                                cwd=cwd, capture_output=True, text=True, timeout=180)
-        except Exception as e:  # noqa: BLE001
-            return "WARN", str(e)
-        both = pr.stderr + "\n" + pr.stdout
-        denied = next((l.strip()[:200] for l in both.splitlines() if PERM_RE.search(l)), "")
+            code, out, err, timed_out = agent_run(
+                ["agy", "--mode", "plan", "-p", agy_brief(
+                    "Run `git rev-parse --is-inside-work-tree` and reply with its output only.")], cwd, 180)
+        except OSError as e:
+            detail = str(e)
+            continue
+        denied = next((l.strip()[:200] for l in (err + "\n" + out).splitlines() if PERM_RE.search(l)), "")
         if denied:
             return "FAIL", "commands are auto-denied in headless mode: " + denied
-        if not pr.stdout.strip():
-            return "FAIL", "agy exited with no output"
-        first = pr.stdout.strip().splitlines()[0][:80]
-        if is_preamble_only(pr.stdout):
-            detail = "inconclusive, agy only announced a step: " + first
-            continue
-        return "PASS", first
+        if code == 0 and not timed_out and expected in ("true", "false") and expected in [line.strip().strip("`") for line in out.splitlines()]:
+            return "PASS", expected
+        detail = "inconclusive probe: " + (out.strip().splitlines() or [f"exit {code}"])[0][:80]
     return "WARN", detail
+
+
+def probe_stamp(path):
+    target = agy_target(path)
+    return "PASS " + hashlib.sha256(os.fsencode(target) + b"\0" + read_bytes(target)).hexdigest() + "\n"
 
 
 def cmd_setup_agy(a):
@@ -763,14 +1252,16 @@ def cmd_setup_agy(a):
         return EXIT_ERROR
     missing, _ = agy_missing(data, False, a.with_readers)
     marker = state_dir() / "agy_probe_ok"
-    if a.if_needed and not missing and marker.exists() and marker.stat().st_mtime >= (path.stat().st_mtime if path.exists() else 0):
+    regular_path(marker)
+    if (a.if_needed and not missing and marker.exists()
+            and read_bytes(marker) == probe_stamp(path).encode()
+            and marker.stat().st_mtime >= path.stat().st_mtime):
         print(json.dumps({"status": "ok", "cached": True}))
         return 0
     applied = None
     if missing:
         ns = argparse.Namespace(action="apply", with_deny=False, with_readers=a.with_readers)
         import io
-        import contextlib
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
             rc = cmd_agy_permissions(ns)
@@ -778,13 +1269,19 @@ def cmd_setup_agy(a):
             print(json.dumps({"status": "ERROR", "error": "could not apply rules"}))
             return EXIT_ERROR
         applied = json.loads(buf.getvalue())
+    before = probe_stamp(path)
     st, detail = agy_probe(os.getcwd())
+    with state_lock(marker.parent):
+        if st == "PASS" and before != probe_stamp(path):
+            st, detail = "WARN", "inconclusive probe: settings changed during verification"
+        regular_path(marker)
+        if st == "PASS":
+            write_atomic(marker, before.encode())
+        elif marker.exists():
+            marker.unlink()
     if st in ("PASS", "WARN"):
-        marker.write_text(iso(now()) + "\n")
         print(json.dumps({"status": "ok", "applied": applied, "probe": detail, "verified": st == "PASS"}, indent=2))
         return 0
-    if marker.exists():
-        marker.unlink()
     hint = ("the denied command is quoted in `probe`. Add that exact command(...) rule to permissions.allow. Use "
             "--with-readers only if the denied command is cat, head or tail: it lets agy read any file it can reach "
             "(secrets included). If the denial persists with the rule present, check which settings file agy reads.")
@@ -856,7 +1353,7 @@ def cmd_doctor(a):
         ma, _ = agy_missing(sd_)
         add("agy permissions", "PASS" if not ma else "WARN",
             "read-only allow rules present" if not ma else f"{len(ma)} read-only rules missing; run: b3.py setup-agy")
-    lp = read_json(limits_path(), {}) if git else {}
+    lp = limits_load() if git else {}
     add("limits.json", "PASS", f"{len(lp)} entries" if isinstance(lp, dict) else "invalid")
     width = max(len(r[0]) for r in rows)
     for n, s, d in rows:
@@ -877,7 +1374,7 @@ def main(argv=None):
     r.add_argument("--mode", choices=["implement", "remediate", "review", "plan"], default="implement")
     r.add_argument("--workdir"); r.add_argument("--files", default=""); r.add_argument("--timeout", type=int)
     s = sub.add_parser("split"); s.add_argument("action", choices=["create", "collect", "apply", "clean"])
-    s.add_argument("--slices", nargs="*", default=[]); s.add_argument("--slice"); s.add_argument("--files", nargs="*"); s.add_argument("--patches", nargs="*", default=[])
+    s.add_argument("--force", action="store_true"); s.add_argument("--slices", nargs="*", default=[]); s.add_argument("--slice"); s.add_argument("--files", nargs="*"); s.add_argument("--patches", nargs="*", default=[])
     g = sub.add_parser("gates"); g.add_argument("--workdir"); g.add_argument("--only"); g.add_argument("--test-cmd")
     rl = sub.add_parser("runlog"); rl.add_argument("action", choices=["add", "summary"]); rl.add_argument("--kv", nargs="*", default=[])
     gd = sub.add_parser("guard"); gd.add_argument("action", choices=["on", "off", "status"])
@@ -931,4 +1428,10 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as e:
+        print(f"b3: {e}", file=sys.stderr)
+        sys.exit(EXIT_ERROR)

@@ -17,7 +17,8 @@ class Base(unittest.TestCase):
         self.repo = self.tmp / "repo"
         self.repo.mkdir()
         self.env = {**os.environ, **GIT_ENV, "PATH": f"{FAKEBIN}:{os.environ['PATH']}", "B3_RETRY_DELAY": "0",
-                    "FAKE_COUNTER": str(self.tmp / "counter"), "FAKE_LOG": str(self.tmp / "calls.log")}
+                    "FAKE_COUNTER": str(self.tmp / "counter"), "FAKE_LOG": str(self.tmp / "calls.log"),
+                    "B3_AGY_SETTINGS": str(self.tmp / "agy" / "settings.json")}
         self.git("init", "-q", "-b", "main")
         (self.repo / "a").mkdir(); (self.repo / "b").mkdir()
         (self.repo / "a" / "x.txt").write_text("1\n"); (self.repo / "b" / "y.txt").write_text("1\n")
@@ -73,6 +74,90 @@ class TestRun(Base):
         r = self.b3("run", "codex", "--brief", str(self.tmp / "brief.md"), "--files", "a/", mode="scope_violation")
         self.assertEqual(r.returncode, b3.EXIT_SCOPE)
         self.assertIn("SCOPE_VIOLATION", r.stdout)
+
+    def run_on_dirty(self, content, rel="b/y.txt", **kw):
+        """Leave a user edit in b/y.txt, then run codex scoped to a/ while it writes `rel`."""
+        (self.repo / "b" / "y.txt").write_text(content)
+        return self.b3("run", "codex", "--mode", "remediate", "--brief", str(self.tmp / "brief.md"), "--files", "a/",
+                       extra={"FAKE_WRITE": rel}, **kw)
+
+    def test_edit_to_already_dirty_file_is_a_scope_violation(self):
+        r = self.run_on_dirty("user edit\n")
+        self.assertEqual(r.returncode, b3.EXIT_SCOPE, r.stdout + r.stderr)
+        self.assertIn('CHANGED_FILES: ["b/y.txt"]', r.stdout)
+        self.assertIn('SCOPE_VIOLATION: ["b/y.txt"]', r.stdout)
+
+    def test_edit_to_already_untracked_file_is_a_scope_violation(self):
+        (self.repo / "b" / "caf\u00e9 n.txt").write_text("user file\n")
+        r = self.run_on_dirty("1\n", rel="b/caf\u00e9 n.txt")
+        self.assertEqual(r.returncode, b3.EXIT_SCOPE, r.stdout + r.stderr)
+
+    def test_reverting_a_user_edit_is_a_scope_violation(self):
+        (self.repo / "b" / "y.txt").write_text("generated\n")
+        self.git("commit", "-qam", "base")
+        r = self.run_on_dirty("user edit\n")  # the fake writes the committed content back
+        self.assertEqual(self.git("status", "--porcelain").stdout, "")
+        self.assertEqual(r.returncode, b3.EXIT_SCOPE, r.stdout + r.stderr)
+
+    def test_untouched_dirty_file_is_not_reported(self):
+        r = self.run_on_dirty("user edit\n", rel="a/new.txt")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn('CHANGED_FILES: ["a/new.txt"]', r.stdout)
+
+    def test_partial_state_lists_edit_to_already_dirty_file(self):
+        r = self.run_on_dirty("user edit\n", mode="limit_after_write")
+        self.assertEqual(r.returncode, b3.EXIT_LIMIT, r.stdout + r.stderr)
+        self.assertIn('PARTIAL_STATE: ["b/y.txt"]', r.stdout)
+
+    def test_no_retry_on_top_of_partial_edits(self):
+        r = self.run_on_dirty("1\n", rel="a/x.txt", mode="transient_after_write")
+        self.assertEqual(r.returncode, b3.EXIT_TRANSIENT, r.stdout + r.stderr)
+        self.assertEqual(len(self.calls()), 1, "must not run twice over partial edits")
+        self.assertIn("NOTE: not retried", r.stdout)
+        self.assertIn('CHANGED_FILES: ["a/x.txt"]', r.stdout)
+        self.assertEqual(json.loads(self.b3("limits", "check", "codex").stdout)["state"], "available")
+
+    def test_failed_run_reports_changes_and_violations(self):
+        r = self.run_on_dirty("1\n", mode="error_after_write")
+        self.assertEqual(r.returncode, b3.EXIT_ERROR, r.stdout + r.stderr)
+        self.assertIn('SCOPE_VIOLATION: ["b/y.txt"]', r.stdout)
+
+    def test_agent_commit_cannot_hide_changes(self):
+        r = self.run_on_dirty("1\n", mode="commit")
+        self.assertEqual(r.returncode, b3.EXIT_SCOPE, r.stdout + r.stderr)
+        self.assertIn('SCOPE_VIOLATION: ["b/y.txt"]', r.stdout)
+        self.assertIn("HEAD_MOVED", r.stdout)
+
+    def test_agent_not_invoked_when_state_cannot_be_recorded(self):
+        (self.repo / ".git" / "index").write_bytes(b"corrupt")
+        r = self.b3("run", "codex", "--brief", str(self.tmp / "brief.md"))
+        self.assertEqual(r.returncode, b3.EXIT_ERROR, r.stdout + r.stderr)
+        self.assertIn("agent not invoked", r.stdout)
+        self.assertEqual(self.calls(), [])
+
+    def test_unverifiable_result_is_not_ok(self):
+        r = self.b3("run", "codex", "--brief", str(self.tmp / "brief.md"), mode="break_git")
+        self.assertEqual(r.returncode, b3.EXIT_ERROR, r.stdout + r.stderr)
+        self.assertIn("SCOPE_CHECK: UNVERIFIED", r.stdout)
+        self.assertNotIn("STATUS: OK", r.stdout)
+
+    def test_rerun_with_same_result_reports_no_changes(self):
+        for want in ('["a/x.txt"]', "[]"):
+            r = self.run_on_dirty("user edit\n", rel="a/x.txt")
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertIn("CHANGED_FILES: " + want, r.stdout)
+
+    def test_repo_without_commits(self):
+        fresh = self.tmp / "fresh"
+        fresh.mkdir()
+        self.git("init", "-q", cwd=fresh)
+        r = self.b3("run", "codex", "--brief", str(self.tmp / "brief.md"), cwd=fresh, extra={"FAKE_WRITE": "n.txt"})
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn('CHANGED_FILES: ["n.txt"]', r.stdout)
+
+    def test_rename_out_of_scope_reports_both_paths(self):
+        self.git("mv", "a/x.txt", "b/x.txt")
+        self.assertEqual(sorted(b3.dirty_snapshot(str(self.repo))), ["a/x.txt", "b/x.txt"])
 
     def test_daily_limit_recorded_and_short_circuits(self):
         r = self.b3("run", "codex", "--brief", str(self.tmp / "brief.md"), mode="limit_daily")
@@ -160,6 +245,13 @@ class TestSilentFailures(Base):
 
     def test_short_real_plan_summary_is_not_a_preamble(self):
         r = self.b3("run", "agy", "--mode", "plan", "--brief", str(self.tmp / "brief.md"), mode="plan_summary")
+        self.assertEqual(r.returncode, b3.EXIT_ERROR, r.stdout)
+        self.assertIn("STATUS: NO_PLAN_BODY", r.stdout)
+        self.assertIn("Retry once", r.stdout)
+        self.assertIn("agy:NO_PLAN_BODY", json.loads(self.b3("runlog", "summary").stdout)["by_agent_status"])
+
+    def test_short_structured_real_plan_is_ok(self):
+        r = self.b3("run", "agy", "--mode", "plan", "--brief", str(self.tmp / "brief.md"), mode="structured_plan")
         self.assertEqual(r.returncode, 0, r.stdout)
         self.assertIn("STATUS: OK", r.stdout)
 
@@ -273,7 +365,7 @@ class TestGuard(Base):
     def test_allow_commit(self):
         self.b3("guard", "on", "--allow-commit")
         self.assertEqual(self.run_guard("Bash", {"command": "git commit -m x"}).returncode, 0)
-        self.assertEqual(self.run_guard("Bash", {"command": "git push"}).returncode, 0)
+        self.assertEqual(self.run_guard("Bash", {"command": "git push"}).returncode, 2)
 
     def test_write_protection(self):
         self.b3("guard", "on", "--write-root", str(self.repo))

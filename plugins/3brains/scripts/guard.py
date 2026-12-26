@@ -224,7 +224,9 @@ def check_path(raw, cwd, cfg, bash=False, read=False, deleting=False, mkdir=Fals
         return "missing or invalid file path"
     if bash and not read and (any(c in raw for c in "$\x60") or
                               (not os.path.isabs(raw) and "$" in str(cwd))):
-        return UNKNOWN
+        # An empty folder destroys nothing, so mkdir may have an unknown part. The known parts are still checked.
+        if not mkdir or STDIN in raw or (not os.path.isabs(raw) and "$" in str(cwd)):
+            return UNKNOWN
     if read and isinstance(raw, Quoted):
         if not glob.has_magic(raw.mask) and not re.search(r"\{[^{}]*,", raw.mask):
             return check_literal(raw.replace(LITERAL, "$"), cwd, cfg, bash, read, deleting, False)
@@ -1366,24 +1368,28 @@ def find_expression(args):
         args = args[2 if args[0] == "-D" else 1:]
     count = next((i for i, a in enumerate(args) if a.startswith("-") or a in ("!", "(", ")", ",")), len(args))
     starts, actions = args[:count] or ["."], []
-    # per open group: patterns required outside, patterns of finished branches, current branch, whether it is negated
-    frames, negated = [([], [], [], False)], False
+    # per open group: patterns required outside, patterns of finished branches, current branch, whether it is negated,
+    # and whether a folder can pass the conditions [outside, in the current branch, in a finished branch]
+    frames, negated = [([], [], [], False, [True, True, False])], False
     pruned, excluded = set(), set()
     it = iter(args[count:])
     for arg in it:
-        outer, done, branch, _ = frames[-1]
+        outer, done, branch, _, folders = frames[-1]
         if arg in ("!", "-not"):
             negated = not negated
             continue
         if arg in ("-o", "-or", ","):
             done.append(list(branch))
             branch.clear()
+            folders[1:] = folders[0], folders[1] or folders[2]
             if len(frames) == 1:
                 excluded.clear()
         elif arg == "(":
-            frames.append((outer + branch, [], [], negated))
+            frames.append((outer + branch, [], [], negated, [folders[1], folders[1], False]))
         elif arg == ")" and len(frames) > 1:
-            _, done, branch, group_negated = frames.pop()
+            _, done, branch, group_negated, inner = frames.pop()
+            if not group_negated:
+                frames[-1][4][1] = inner[1] or inner[2]
             if not group_negated and all(done + [branch]):  # every alternative has its own pattern
                 frames[-1][2].extend(p for alternative in done + [branch] for p in alternative)
         elif arg in FIND_PATTERNS or arg == "-empty":
@@ -1392,8 +1398,11 @@ def find_expression(args):
                 branch.append(pattern)
             if (negated + sum(frame[3] for frame in frames)) % 2:
                 excluded.add(pattern)
-        elif arg == "-prune":  # it works whenever it is reached, also inside a negated group
-            pruned.update(outer + branch)
+            if arg == "-empty":
+                folders[1] = False
+        elif arg == "-prune":  # it works whenever a folder reaches it, also inside a negated group
+            if folders[1]:
+                pruned.update(outer + branch)
         elif arg in ("-exec", "-execdir", "-ok", "-okdir"):
             command = []
             for word in it:
@@ -1408,7 +1417,11 @@ def find_expression(args):
             if arg == "-fprintf":
                 next(it, None)
         elif arg in FIND_VALUES or re.fullmatch(r"-newer[aBcm][aBcmt]", arg):
-            next(it, None)
+            value = next(it, "")
+            if arg == "-type":
+                folders[1] = folders[1] and ("d" in value.split(",")) != negated
+            elif arg not in ("-maxdepth", "-regextype", "-printf") and (arg, value) not in (("-mindepth", "0"), ("-mindepth", "1")):
+                folders[1] = False  # .git may fail this test, and then -prune does not run for it
         negated = False
     return starts, actions
 
@@ -1432,7 +1445,9 @@ def find_samples(start, patterns):
 
 def find_pattern(kind, pattern):
     """A find pattern as a glob. A regex is reduced to its literal text and wildcards."""
-    return pattern.replace(LITERAL, "$").replace(".*", "*").replace("\\", "") if "regex" in kind else pattern
+    if "regex" in kind:
+        pattern = pattern.replace(LITERAL, "$").lstrip("^").rstrip("$").replace(".*", "*").replace("\\", "")
+    return pattern.lower() if kind.startswith("-i") else pattern
 
 
 def skips_folder(args, pruned, excluded, folder):
@@ -1442,11 +1457,12 @@ def skips_folder(args, pruned, excluded, folder):
         return True
 
     def matches(kind, pattern, path):
-        return fnmatch.fnmatchcase(os.path.basename(path) if kind in ("-name", "-iname") else path, find_pattern(kind, pattern))
-    # Without -prune, only a path pattern that covers the contents keeps find out.
+        path = os.path.basename(path) if kind in ("-name", "-iname") else path
+        return fnmatch.fnmatchcase(path.lower() if kind.startswith("-i") else path, find_pattern(kind, pattern))
+    # A pruned folder is out. Otherwise the pattern must cover the contents, which only a path pattern can.
     return (any(matches(kind, p, folder) for kind, p in pruned if kind != "-empty") or
             any(matches(kind, p, folder + "/config") and matches(kind, p, folder + "/guard.json")
-                for kind, p in excluded if kind not in ("-name", "-iname", "-empty")))
+                for kind, p in excluded | pruned if kind not in ("-name", "-iname", "-empty")))
 
 
 def find_states(start, cfg):
@@ -1589,8 +1605,6 @@ def inspect_words(words, cwd, cfg, depth, state=None):
         return UNKNOWN
     for target in targets:
         denied = check_path(target, cwd, cfg, bash=True, deleting=deleting or isinstance(target, Removed), mkdir=name == "mkdir")
-        if denied == UNKNOWN and name == "mkdir" and STDIN not in target:
-            continue  # an empty folder destroys nothing, and a later write into it is checked on its own
         if denied:
             return denied
     return None

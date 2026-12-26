@@ -1380,13 +1380,22 @@ class TestGuardTables(Base):
         edit = " -type f -exec sed -i s/a/b/ {} +"
         both = " -not -path '%s/.git/*' -not -path '%s/.3brains/*'"
         root = str(self.repo)
+        prune = " -not \\( -path ./.git -prune \\) -not \\( -path ./.3brains -prune \\)"
         self.table({self.WRITE: ["find $PWD" + both % (".", ".") + edit, "cd a && find .." + both % (".", ".") + edit,
                                  "find $PWD -path ./.git -prune -o -path ./.3brains -prune -o" + edit,
                                  "find . -path './*'" + edit, "find . -path '*/.*'" + edit, "find ." + edit + both % (".", "."),
-                                 "find ." + both % (".", ".") + " -name x -o" + edit]},
+                                 "find ." + both % (".", ".") + " -name x -o" + edit,
+                                 "find . -type f" + prune + edit[8:], "find . \\( -type f \\)" + prune + edit[8:],
+                                 "find . -not -type d" + prune + edit, "find . -size +9k" + prune + edit,
+                                 "find . -mindepth 2" + prune + edit, "find . -name '.*' -type f -prune -o" + edit,
+                                 "find $PWD -path './.git/*' -prune -o -path './.3brains/*' -prune -o" + edit]},
                    ["find " + start + both % (glob, glob) + edit for start, glob in
                     ((".", "."), (".", "*"), ("./", "."), ("$PWD", "*"), ('"$PWD"', "*"), (root, root), ("../" + self.repo.name, "*"))] +
-                   ["cd a && find .." + both % ("*", "*") + edit, "cd a && find .." + both % ("..", "..") + edit,
+                   ["find . -path '%s/.git/*' -prune -o -path '%s/.3brains/*' -prune -o" % (glob, glob) + edit for glob in ".*"] +
+                   ["find . -type d" + prune + " -o" + edit, "find . -maxdepth 3" + prune + edit, "find . \\( -type d -o -type l \\)" + prune + " -o" + edit,
+                    "find . -not -regex '^\\./\\.git/.*' -not -regex '^\\./\\.3brains/.*$'" + edit,
+                    "find . -not -ipath './.GIT/*' -not -ipath './.3BRAINS/*'" + edit,
+                    "cd a && find .." + both % ("*", "*") + edit, "cd a && find .." + both % ("..", "..") + edit,
                     "find . -not \\( -path ./.git -prune \\) -not \\( -path ./.3brains -prune \\)" + edit,
                     "find . -not \\( -path './.git/*' -o -path './.3brains/*' \\)" + edit, "find . -not -path '*/.*'" + edit,
                     "find $PWD \\( -name .git -o -name .3brains \\) -prune -o" + edit])
@@ -1426,17 +1435,17 @@ class TestGuardTables(Base):
 
     def test_patch_and_directory_writes(self):
         self.table({self.OUTSIDE: ["patch -p1 -d /etc < f", "patch -p1 --directory=/etc < f", "patch -o /etc/x a/x.txt < f",
-                                   "patch -r /etc/r < f", "cd /etc && patch -p1 < f", "patch -fiCheck /etc/x",
+                                   "patch -r /etc/r < f", 'mkdir -p /etc/"$APP"', 'cd /etc && mkdir -p "$SUB"', "cd /etc && patch -p1 < f", "patch -fiCheck /etc/x",
                                    "patch -d src -o ../../../../etc/x a/x.txt", "mkdir -p /etc/x",
                                    "git -C /etc apply p.patch", "git apply --directory=/etc p.patch",
                                    "git -C /etc apply --stat --apply p.patch"],
                     self.READ: ["patch .env < f", "patch -d src ../.env", "patch -p1 --reject-file=.env"],
-                    self.WRITE: ["mkdir .git/x", "mkdir .3brains/../../x", "patch .git/config < f"],
-                    self.UNKNOWN: ['mkdir -p "$NOWHERE" && touch "$NOWHERE/x"', "ls | xargs patch -p1", "ls | xargs mkdir", "ls | xargs git apply"]},
+                    self.WRITE: ['mkdir -p .git/"$BRANCH"', 'mkdir -p "$NOWHERE/.3brains"', 'mkdir -p .3brains/../../"$NAME"', "mkdir .git/x", "mkdir .3brains/../../x", "patch .git/config < f"],
+                    self.UNKNOWN: ["cd - && mkdir -p sub", "cd - && mkdir -p .git/x", 'mkdir -p "$NOWHERE" && touch "$NOWHERE/x"', "ls | xargs patch -p1", "ls | xargs mkdir", "ls | xargs git apply"]},
                    ["patch -p1 < fix.patch", "patch -p1 -i fix.patch", "patch -p1 -d src < f", "patch --dry-run -d /etc < f",
                     "patch a/x.txt /tmp/fix.patch", "patch -r - -p1 < f", "patch -C -d /etc", "patch --check -d /etc",
                     "mkdir -p a/b/c", "mkdir -p src/credentials", "mkdir -m 700 a/k", "mkdir -p /tmp/work",
-                    'mkdir -p "$(dirname build/x)"', 'for d in a b; do mkdir -p "$d"; done', 'mkdir -p "$NOWHERE"',
+                    'mkdir -p "$(dirname build/x)"', 'for d in a b; do mkdir -p "$d"; done', 'mkdir -p "$NOWHERE"', 'mkdir -p /tmp/"$SUB"', 'mkdir -p "build/$NAME/x"', 'cd src && mkdir -p "$NAME"',
                     "git apply p.patch", "git apply --check p.patch", "git apply --stat /tmp/p.patch",
                     "git -C /etc apply --numstat p.patch", "git -C /etc apply --summary p.patch"])
 
@@ -1467,7 +1476,7 @@ class TestGuardTables(Base):
         self.table({self.READ: ["tar -C ~/.ssh -cf x.tar .", "tar cf x.tar -C ~/.aws credentials", "tar -czf x.tgz --directory ~/.gnupg ."],
                     self.OUTSIDE: ["tar -xf x.tar -C /etc", "tar xCf /etc x.tar", "cd /etc; tar xf x.tar", "cd /etc && unzip x.zip", "tar -czf /etc/x.tgz src",
                                    "tar czf /etc/x.tgz src", "tar --extract --file x.tar --directory /etc",
-                                   "timeout 60 tar -I gzip -cf /etc/x.tgz src"]},
+                                   "timeout 60 tar -I gzip -cf /etc/x.tgz src", "timeout 60 unzip -d /etc x.zip -x gzip"]},
                    ["tar -C src -cf x.tar .", "tar xf x.tar", "tar -tf x.tar", "cd /etc; tar tf x.tar", "cd /etc; unzip -l x.zip", "tar czf - src",
                     "tar -xOf x.tar a", "tar -C /usr -cf x.tar share", "unzip x.zip"])
 

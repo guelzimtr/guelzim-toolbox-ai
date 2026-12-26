@@ -41,6 +41,10 @@ A short usage-limit banner alone on stdout, or on stderr when stdout is empty, c
 
 The agent ended without a usable answer. For a plan, Claude retries once and then asks you before planning without agy.
 
+## `b3 run` reports `EXIT: 124`
+
+Look for `NOTE: timed out after <N>s; raise --timeout or narrow the brief`. If it appears, give the agent more seconds per attempt with `--timeout` or narrow the brief. A silent timeout leaves `RAW` blank. The agent can also exit 124 on its own.
+
 ## An agent is reported as limited, but it works again
 
 `b3` waits for the reset time, which can be an estimate. Clear it:

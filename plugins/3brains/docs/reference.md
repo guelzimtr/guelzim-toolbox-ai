@@ -225,6 +225,8 @@ All of these are in `.3brains/` in the target repository, which git ignores:
 | `agy_probe_ok` | Marks that agy access was tested with the current settings |
 | `.lock` | Lock used while the state files are updated |
 
+In `runs/runs.jsonl`, each started run records `timed_out` as `true` if the last attempt exceeded its timeout and `false` otherwise, including when the agent itself exits 124.
+
 ## Measuring a task
 
 Create a task after sizing. Use the returned ID in place of ID below. Full mode uses L.

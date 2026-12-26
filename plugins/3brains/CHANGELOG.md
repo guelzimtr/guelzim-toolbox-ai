@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 
+- Agent runs: Report timeouts with the time limit and retry advice, and record `timed_out` in the run log.
 - Guard: Block unfiltered `find -exec` writes that can reach protected `.3brains` state and suggest the exclusion.
 - Guard: Check write destinations for `patch`, `mkdir`, `git apply`, `gzip` and `gunzip`, including through `xargs`.
 - Guard: Follow folder changes and variable assignments in literal `eval` commands when checking later writes.

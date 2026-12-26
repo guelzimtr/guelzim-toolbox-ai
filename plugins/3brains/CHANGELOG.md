@@ -1,5 +1,9 @@
 # Changelog
 
+## [Unreleased]
+
+- Track task size, agent usage including retries, gate results, reviews and user outcomes. `b3 runlog cost` reports measured and estimated costs per agent and accepted change.
+
 ## [0.4.0] - 2026-12-26
 
 Behaviour changes to check when upgrading:

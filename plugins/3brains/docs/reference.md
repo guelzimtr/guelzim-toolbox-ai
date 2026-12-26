@@ -224,3 +224,25 @@ All of these are in `.3brains/` in the target repository, which git ignores:
 | `worktrees.json` | Worktrees created by `split` |
 | `agy_probe_ok` | Marks that agy access was tested with the current settings |
 | `.lock` | Lock used while the state files are updated |
+
+## Measuring a task
+
+Create a task after sizing. Use the returned ID in place of ID below. Full mode uses L.
+
+```text
+b3 runlog task --class S|M|L
+b3 run codex --brief brief.md --task ID --round 0
+b3 gates --task ID --round 0
+b3 runlog review --task ID --verdict APPROVED|APPROVED_WITH_COMMENTS|CHANGES_REQUIRED --round N [--blocking N]
+b3 runlog usage --task ID --role implementer|reviewer|planner|orchestrator --tokens N [--duration N] [--model sonnet|opus|haiku|fable] [--effort low|medium|high] [--round N]
+b3 runlog outcome --task ID --result accepted|rejected|reverted
+b3 runlog cost
+b3 runlog summary
+b3 runlog add --kv event=failover
+```
+
+Both agents and gates accept optional task IDs and rounds (0–99, default 0). Unknown or malformed IDs exit 12 before execution. Other numbers are integers from 0 through 999999999999. Log Claude usage only from Agent tool reports, with optional duration in seconds. Record the user's decision when known. The last outcome wins.
+
+Each started run records task and class when linked, round, input_chars (brief length), output_chars (stdout before redaction across attempts), attempts, limit_hit, duration_s including retry delays but, on Linux, not the time a computer sleeps, and files_changed when verified. Codex's final “tokens used” pair supplies reported tokens. Otherwise each attempt estimates one token per four brief and output characters rounded up. The sum is estimated if any attempt needed estimation. **Estimates are a lower bound** because they exclude files the agent reads. Gates store status and failed and skipped gate names.
+
+Cost groups tasks by class and runs by agent, including unlinked runs in unknown. Rework sums each task's highest round. Gate failures count FAIL events. Per accepted change divides each agent's reported tokens, estimated tokens and seconds for all accepted, rejected and reverted tasks by the number accepted in that class. A class with no acceptances returns null. Missing measurements are null and available figures can be partial. Check missing for unfinished tasks excluded from this calculation, gaps in Claude usage, gates and reviews, unlinked or unmetered runs and unreadable lines. Compare agents separately because their tokens have different meanings. Summary counts readable objects and retains the agent status and failover breakdown.

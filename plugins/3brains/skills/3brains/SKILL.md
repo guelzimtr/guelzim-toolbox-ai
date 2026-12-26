@@ -34,6 +34,8 @@ Tell the user in one line that Claude is checking the repository and tools, incl
   - **L**: touches auth, crypto, secrets, network exposure, untrusted input parsing, dependencies, infra or data migrations, or spans multiple components.
   - `--fast` forces S, `--careful` forces L. If unsure, pick the lower class and escalate only on a concrete risk.
 
+After sizing, create a task id and record costs as the protocol says. A finished run is not acceptance: log the outcome only when the user accepts, rejects or reverts the change.
+
 ## Phase 1 - Plan
 
 Tell the user in one line whether agy or Claude is planning, or whether the lite run skips planning.

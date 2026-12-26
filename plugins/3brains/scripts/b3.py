@@ -514,24 +514,186 @@ def runlog_add(entry, cwd=None):
             f.write(json.dumps(entry, sort_keys=True) + "\n")
 
 
-def runlog_summary(cwd=None):
+TASK_ID = re.compile(r"t[0-9]{8}T[0-9]{6}-[a-f0-9]{6}")
+CLASSES = ("S", "M", "L")
+RESULTS = ("accepted", "rejected", "reverted")
+METRICS = ("tokens_reported", "tokens_estimated", "duration_s")
+
+
+def read_log(cwd=None):
     sd = state_dir(cwd)
-    rows = []
+    rows, bad = [], 0
     with state_lock(sd):
-        d = ensure_dir(sd / "runs")
-        p = d / "runs.jsonl"
+        p = ensure_dir(sd / "runs") / "runs.jsonl"
         if regular_path(p):
             for line in read_bytes(p).splitlines():
                 try:
-                    rows.append(json.loads(line))
-                except ValueError:
-                    pass
+                    row = json.loads(line.decode())
+                except (ValueError, RecursionError):
+                    row = None
+                if isinstance(row, dict):
+                    rows.append(row)
+                else:
+                    bad += 1
+    return rows, bad
+
+
+def tasks(rows):
+    return {r["task"]: r["class"] for r in rows if r.get("event") == "task"
+            and isinstance(r.get("task"), str) and TASK_ID.fullmatch(r["task"]) and r.get("class") in CLASSES}
+
+
+def task_fields(a, cwd=None):
+    if vars(a).get("task") is None:
+        return {}
+    if not TASK_ID.fullmatch(a.task):
+        raise ValueError("malformed task id, expected tYYYYMMDDTHHMMSS-abcdef")
+    size = tasks(read_log(cwd)[0]).get(a.task)
+    if not size:
+        raise ValueError("unknown task id in runs.jsonl")
+    return {"task": a.task, "class": size}
+
+
+def runlog_summary(cwd=None):
+    rows, _ = read_log(cwd)
     by = {}
     for r in rows:
-        k = (r.get("agent", "?"), r.get("status", "?"))
-        by[k] = by.get(k, 0) + 1
-    return {"total": len(rows), "by_agent_status": {f"{a}:{s}": n for (a, s), n in sorted(by.items())},
+        if r.get("event") in ("task", "usage", "review", "gates", "outcome"):
+            continue
+        agent, status = r.get("agent", "?"), r.get("status", "?")
+        if isinstance(agent, str) and isinstance(status, str):
+            key = agent + ":" + status
+            by[key] = by.get(key, 0) + 1
+    return {"total": len(rows), "by_agent_status": dict(sorted(by.items())),
             "failovers": sum(1 for r in rows if r.get("event") == "failover")}
+
+
+def attempt_tokens(agent, input_chars, out, err):
+    if agent == "codex":
+        for stream in (err, out):
+            tail = [line for line in stream.splitlines() if line.strip()][-2:]
+            if len(tail) == 2 and tail[0] == "tokens used" and re.fullmatch(
+                    r"[0-9]{1,18}|[0-9]{1,3}([,. ])[0-9]{3}(?:\1[0-9]{3}){0,4}", tail[1]):
+                return int(re.sub("[,. ]", "", tail[1])), "reported"
+    return (input_chars + len(out) + 3) // 4, "estimated"
+
+
+def add_usage(group, agent, row):
+    stats = group.setdefault(agent, dict.fromkeys(METRICS))
+    stats["runs"] = stats.get("runs", 0) + 1
+    source, tokens = row.get("tokens_source"), row.get("tokens")
+    if source in ("reported", "estimated") and type(tokens) is int and 0 <= tokens <= 10**20:
+        key = "tokens_" + source
+        stats[key] = (stats[key] or 0) + tokens
+    duration = row.get("duration_s")
+    if type(duration) in (int, float) and 0 <= duration <= 10**12:
+        stats["duration_s"] = round((stats["duration_s"] or 0) + duration, 6)
+
+
+def runlog_cost(cwd=None):
+    rows, bad = read_log(cwd)
+    sizes = tasks(rows)
+    outcomes, rounds, agents = {}, {}, {}
+    seen = {key: set() for key in ("outcome", "claude_usage", "gates", "review")}
+    missing = dict(unreadable_lines=bad, runs_without_task=0, runs_without_tokens=0)
+    classes, finished = {}, {}
+    for size in (*CLASSES, "unknown"):
+        classes[size] = dict.fromkeys(("tasks", *RESULTS, "no_outcome", "rework_rounds",
+                                       "gate_failures", "limit_hits"), 0)
+        classes[size]["by_agent"] = {}
+        finished[size] = {}
+    runs = []
+    for row in rows:
+        task, event = row.get("task"), row.get("event")
+        if not isinstance(task, str) or not TASK_ID.fullmatch(task):
+            task = None
+        if task:
+            sizes.setdefault(task, "unknown")
+        size = sizes.get(task, "unknown")
+        bucket = classes[size]
+        n = row.get("round")
+        if task and type(n) is int and 0 <= n <= 99:
+            rounds[task] = max(rounds.get(task, 0), n)
+        if event == "outcome" and task and row.get("result") in RESULTS:
+            outcomes[task] = row["result"]
+            seen["outcome"].add(task)
+        elif event in ("gates", "review") and task:
+            seen[event].add(task)
+            bucket["gate_failures"] += event == "gates" and row.get("status") == "FAIL"
+        elif (event == "usage" and row.get("agent") == "claude") or (
+                event is None and row.get("agent") in ("codex", "agy")):
+            agent = row["agent"]
+            if agent == "claude" and type(row.get("tokens")) is int and 0 <= row["tokens"] <= 10**20:
+                seen["claude_usage"].add(task)
+            missing["runs_without_task"] += task is None
+            missing["runs_without_tokens"] += (type(row.get("tokens")) is not int or
+                                               not 0 <= row["tokens"] <= 10**20 or row.get("tokens_source") not in ("estimated", "reported"))
+            add_usage(agents, agent, row)
+            add_usage(bucket["by_agent"], agent, row)
+            bucket["limit_hits"] += row.get("limit_hit") is True
+            runs.append((task, size, agent, row))
+    for task, size in sizes.items():
+        bucket = classes[size]
+        bucket["tasks"] += 1
+        bucket[outcomes.get(task, "no_outcome")] += 1
+        bucket["rework_rounds"] += rounds.get(task, 0)
+    for task, size, agent, row in runs:
+        if task in outcomes:
+            add_usage(finished[size], agent, row)
+    for key, ids in seen.items():
+        missing["without_" + key] = sorted(sizes.keys() - ids)
+    costs = {}
+    for size, bucket in classes.items():
+        count = bucket["accepted"]
+        costs[size] = {agent: {key: value / count if value is not None else None
+                               for key, value in stats.items() if key in METRICS}
+                       for agent, stats in finished[size].items()} if count else None
+    return dict(by_class=classes, by_agent=agents, per_accepted_change=costs, missing=missing,
+                notes=["Estimated tokens are a lower bound because they omit files read by agents.",
+                       "Tokens of different agents are not comparable. There is no total over agents."])
+
+
+def bounded(value):
+    if not re.fullmatch("[0-9]{1,12}", value):
+        raise argparse.ArgumentTypeError("expected a non-negative integer up to 999999999999")
+    return int(value)
+
+
+def log_parser(rl):
+    actions = rl.add_subparsers(dest="action", required=True)
+    actions.add_parser("add").add_argument("--kv", nargs="*", default=[])
+    actions.add_parser("summary")
+    actions.add_parser("cost")
+    actions.add_parser("task").add_argument("--class", choices=CLASSES, required=True)
+    review = actions.add_parser("review")
+    review.add_argument("--verdict", required=True, choices=["APPROVED", "APPROVED_WITH_COMMENTS", "CHANGES_REQUIRED"])
+    review.add_argument("--blocking", type=bounded)
+    usage = actions.add_parser("usage")
+    usage.add_argument("--role", required=True, choices=["implementer", "reviewer", "planner", "orchestrator"])
+    usage.add_argument("--tokens", required=True, type=bounded)
+    usage.add_argument("--duration", dest="duration_s", type=bounded)
+    usage.add_argument("--model", choices=["sonnet", "opus", "haiku", "fable"])
+    usage.add_argument("--effort", choices=["low", "medium", "high"])
+    outcome = actions.add_parser("outcome")
+    outcome.add_argument("--result", required=True, choices=RESULTS)
+    for parser in (review, usage, outcome):
+        parser.add_argument("--task", required=True)
+    for parser in (review, usage):
+        parser.add_argument("--round", type=int, choices=range(100), metavar="0..99", required=parser is review)
+
+
+def log_event(a):
+    if a.action == "task":
+        entry = {"task": time.strftime("t%Y%m%dT%H%M%S-") + uuid.uuid4().hex[:6], "class": vars(a)["class"]}
+    else:
+        task_fields(a)
+        entry = {k: v for k, v in vars(a).items() if k not in ("cmd", "action") and v is not None}
+        if a.action == "usage":
+            entry.update(agent="claude", tokens_source="reported")
+    runlog_add(dict(entry, event=a.action))
+    if a.action == "task":
+        print(json.dumps(entry))
+    return 0
 
 
 # ---------------------------------------------------------------- git status
@@ -811,7 +973,7 @@ class PipeReader(threading.Thread):
         return data.replace("\r\n", "\n").replace("\r", "\n")
 
 
-def agent_run(cmd, cwd, timeout, stdin=None):
+def agent_run(cmd, cwd, timeout, stdin=None, measure=None):
     """Run an agent. Return (exit code, stdout, stderr, timed out, whether a detached process holds the output)."""
     p, pending, readers = None, None, []
     killed, cleaning = False, False
@@ -869,6 +1031,8 @@ def agent_run(cmd, cwd, timeout, stdin=None):
                 source.close()
             if p is not None:
                 p.wait()
+                if measure:
+                    measure(readers[0].text() if readers else "", readers[1].text() if readers else "")
                 busy = [reader.pipe for reader in readers if reader.is_alive()]
                 for stream in (p.stdout, p.stderr):
                     if stream not in busy:
@@ -1017,6 +1181,7 @@ def run_checked(a, run_id, cleanup):
     sd = state_dir(workdir)
     runs = ensure_dir(sd / "runs")
     regular_path(runs / "runs.jsonl")
+    entry = dict(task_fields(a, workdir), agent=agent, mode=mode, effort=effort, id=run_id, round=vars(a).get("round", 0))
     prune_runs(runs, run_id)
     brief_text = read_input(Path(a.brief)).decode()
     progress("checking brief, limits and runtime state")
@@ -1046,7 +1211,7 @@ def run_checked(a, run_id, cleanup):
         except SNAPSHOT_ERRORS as e:
             emit([("STATUS", "ERROR"), ("AGENT", agent), ("RAW", "cannot record working tree state: " + error_line(e)),
                   ("NOTE", "agent not invoked: its changes could not have been checked")] + notes)
-            runlog_add({"agent": agent, "mode": mode, "effort": effort, "status": "ERROR", "id": run_id}, workdir)
+            runlog_add(dict(entry, status="ERROR"), workdir)
             return EXIT_ERROR
     progress("working tree state recorded" if check else "run state recorded")
     brief = runs / f"{run_id}.brief"
@@ -1058,16 +1223,31 @@ def run_checked(a, run_id, cleanup):
     sandbox = cmd[3] if agent == "codex" else "none (agy permissions)"
     progress(f"starting {agent}: mode={mode if agent == 'codex' else 'plan'}, sandbox={sandbox}, timeout={timeout}s")
     retry_delay = float(os.environ.get("B3_RETRY_DELAY", "30"))
-    started = time.time()
+    started = time.monotonic()  # leaves out time in suspend, like the timeout
+
+    def measure(out, err):
+        tokens, source = attempt_tokens(agent, len(brief_text), out, err)
+        entry.update(input_chars=len(brief_text), output_chars=entry.get("output_chars", 0) + len(out),
+                     attempts=entry.get("attempts", 0) + 1, tokens=entry.get("tokens", 0) + tokens,
+                     tokens_source="estimated" if entry.get("tokens_source") == "estimated" else source,
+                     limit_hit=False, duration_s=round(time.monotonic() - started, 1))
+
+    def record_run():
+        if "attempts" in entry:
+            entry.setdefault("status", "ERROR")
+            runlog_add(entry, workdir)
+
+    cleanup.callback(record_run)
     verdict, last, retry_note, detached = None, None, [], False
     reply_required = not writes
     for attempt in range(2):
         try:
-            code, out, err, timed_out, held = agent_run(cmd, workdir, timeout, stdin)
+            code, out, err, timed_out, held = agent_run(cmd, workdir, timeout, stdin, measure)
         except OSError as e:
             emit([("STATUS", "ERROR"), ("AGENT", agent), ("EXIT", "127" if isinstance(e, FileNotFoundError) else "126"),
                   ("RAW", redact(str(e)))] + notes + (check.report()[0] if check else []))
-            runlog_add({"agent": agent, "mode": mode, "effort": effort, "status": "ERROR", "id": run_id}, workdir)
+            if "attempts" not in entry:
+                runlog_add(dict(entry, status="ERROR"), workdir)
             return EXIT_ERROR
         last = (code, out, err, timed_out)
         detached = detached or held
@@ -1091,7 +1271,7 @@ def run_checked(a, run_id, cleanup):
             break
         time.sleep(retry_delay)
     code, out, err, timed_out = last
-    dur = round(time.time() - started, 1)
+    dur = round(time.monotonic() - started, 1)
     denied = permission_line(err)
     incomplete = agent == "agy" and (is_preamble_only(out) or is_plan_pointer(out))
     out, err = redact(out), redact(err)
@@ -1103,7 +1283,7 @@ def run_checked(a, run_id, cleanup):
     kind = verdict["kind"]
     if kind == "TRANSIENT" and verdict["rate_limited"] and not retry_note:
         kind = "LIMIT"  # repeated rate limiting is treated as a limit
-    entry = {"id": run_id, "agent": agent, "mode": mode, "effort": effort, "duration_s": dur, "exit": code}
+    entry.update(duration_s=dur, exit=code, limit_hit=kind == "LIMIT")
     wfields, wok, wcount = check.report() if check else ([], True, None)
     if detached:
         wfields = wfields + [("DETACHED_PROCESS", "a process that left the agent's group kept its output open and may still be running; "
@@ -1116,32 +1296,32 @@ def run_checked(a, run_id, cleanup):
     if wok is None or (not writes and wok is False):
         status = "ERROR" if wok is None else "SCOPE_VIOLATION"
         emit([("STATUS", status), ("AGENT", agent), ("EXIT", code), ("OUTPUT_FILE", str(outfile))] + retry_note + wfields)
-        runlog_add({**entry, "status": status}, workdir)
+        entry["status"] = status
         return EXIT_ERROR if wok is None else EXIT_SCOPE
     if denied and not out.strip():
         fix = (f'python3 "{Path(__file__).resolve()}" agy-permissions apply' if agent == "agy"
                else "grant the agent the permission it needs, then re-run once")
         emit([("STATUS", "PERMISSION_DENIED"), ("AGENT", agent), ("EXIT", code), ("RAW", perm_line), ("FIX", fix),
               ("NOTE", "do not retry with the same settings; failover does not apply (not a usage limit)")] + wfields)
-        runlog_add({**entry, "status": "PERMISSION_DENIED"}, workdir)
+        entry["status"] = "PERMISSION_DENIED"
         return EXIT_PERMISSION
     if code == 0 and not timed_out and not out.strip() and reply_required and kind != "LIMIT":
         emit([("STATUS", "EMPTY_OUTPUT"), ("AGENT", agent), ("EXIT", code),
               ("RAW", (err.strip().splitlines() or [""])[-1][:300]),
               ("NOTE", "agent exited 0 but produced no output; treated as a failure, not a result")] + wfields)
-        runlog_add({**entry, "status": "EMPTY_OUTPUT"}, workdir)
+        entry["status"] = "EMPTY_OUTPUT"
         return EXIT_ERROR
     if code == 0 and not timed_out and agent == "agy" and is_short(out) and re.search(
             r"(?i)\b(?:can['’]t|cannot|could not|couldn['’]t|unable to|failed to) (?:access|open|read|view)\b.{0,120}(?:brief|instructions|file)", out):
         emit([("STATUS", "ERROR"), ("AGENT", agent), ("NOTE", "agy could not read the brief")] + wfields)
-        runlog_add({**entry, "status": "ERROR"}, workdir)
+        entry["status"] = "ERROR"
         return EXIT_ERROR
     if code == 0 and not timed_out and incomplete:
         status = "PREAMBLE_ONLY" if is_preamble_only(out) else "NO_PLAN_BODY"
         emit([("STATUS", status), ("AGENT", agent), ("EXIT", code), ("RAW", out.strip()[:300]),
               ("NOTE", "agent printed only an announcement or plan file reference without a plan body. "
                        "Retry once; if it repeats, fail over to another planner")] + wfields)
-        runlog_add({**entry, "status": status}, workdir)
+        entry["status"] = status
         return EXIT_ERROR
     if kind == "LIMIT":
         rec = limits_record(agent, verdict["reset_seconds"], verdict["scope"], verdict["raw"], workdir)
@@ -1149,13 +1329,13 @@ def run_checked(a, run_id, cleanup):
                   ("RESET_ESTIMATED", str(rec["estimated"]).lower()), ("RAW", verdict["raw"])]
         # on a limit the changed files are the partial state handed to the substitute
         emit(fields + [("PARTIAL_STATE" if k == "CHANGED_FILES" else k, v) for k, v in wfields])
-        runlog_add({**entry, "status": "LIMIT"}, workdir)
+        entry["status"] = "LIMIT"
         return EXIT_LIMIT
     if kind in ("TRANSIENT", "ERROR"):
         tail = (err or out)[-1500:]
         emit([("STATUS", "TRANSIENT_FAILED" if kind == "TRANSIENT" else "ERROR"), ("AGENT", agent), ("EXIT", code),
               ("RAW", verdict["raw"] or tail.strip().splitlines()[-1] if tail.strip() else "")] + retry_note + wfields, tail)
-        runlog_add({**entry, "status": kind}, workdir)
+        entry["status"] = kind
         return EXIT_TRANSIENT if kind == "TRANSIENT" else EXIT_ERROR
     limits_clear(agent, workdir)
     fields = [("STATUS", "OK" if wok else "SCOPE_VIOLATION"), ("AGENT", agent), ("MODE", mode), ("EFFORT", effort), ("DURATION_S", dur), ("OUTPUT_FILE", str(outfile))]
@@ -1169,7 +1349,7 @@ def run_checked(a, run_id, cleanup):
         cap = int(os.environ.get("B3_MAX_OUT", "60000"))
         body = out if len(out) <= cap else out[:cap] + f"\n[truncated; full output in {outfile}]"
     emit(fields, body)
-    runlog_add({**entry, "status": "OK" if exit_code == 0 else "SCOPE_VIOLATION"}, workdir)
+    entry["status"] = "OK" if exit_code == 0 else "SCOPE_VIOLATION"
     return exit_code
 
 
@@ -1637,6 +1817,7 @@ GATES = ("tests", "lint", "secrets", "sast", "audit")
 
 def cmd_gates(a):
     cwd = str(Path(a.workdir or os.getcwd()).resolve())
+    task_fields(a, cwd)
     only = {n.strip() for n in a.only.split(",") if n.strip()} if a.only is not None else None
     if only is not None and (not only or only - set(GATES)):
         raise ValueError(f"--only: unknown or missing gate {', '.join(sorted(only - set(GATES)))}; choose from {', '.join(GATES)}")
@@ -1694,6 +1875,8 @@ def cmd_gates(a):
     skipped = [r["name"] for r in results if r["status"] == "skipped"]
     # lint, SAST and audits are optional; a run without tests, or without any result, proves too little to pass
     status = "FAIL" if failed else "INCOMPLETE" if "tests" in skipped or len(skipped) == len(results) else "PASS"
+    if vars(a).get("task"):
+        runlog_add(dict(event="gates", task=a.task, status=status, failed=failed, skipped=skipped, round=vars(a).get("round", 0)), cwd)
     print(json.dumps({"status": status, "failed": failed, "skipped": skipped, "results": results}, indent=2))
     return {"FAIL": 1, "INCOMPLETE": EXIT_INCOMPLETE, "PASS": EXIT_OK}[status]
 
@@ -1991,7 +2174,10 @@ def main(argv=None):
     s = sub.add_parser("split"); s.add_argument("action", choices=["create", "collect", "apply", "clean"])
     s.add_argument("--force", action="store_true"); s.add_argument("--slices", nargs="*", default=[]); s.add_argument("--slice"); s.add_argument("--files", nargs="*"); s.add_argument("--patches", nargs="*", default=[])
     g = sub.add_parser("gates"); g.add_argument("--workdir"); g.add_argument("--only"); g.add_argument("--test-cmd")
-    rl = sub.add_parser("runlog"); rl.add_argument("action", choices=["add", "summary"]); rl.add_argument("--kv", nargs="*", default=[])
+    rl = sub.add_parser("runlog"); log_parser(rl)
+    for parser in (r, g):
+        parser.add_argument("--task")
+        parser.add_argument("--round", type=int, choices=range(100), metavar="0..99", default=0)
     gd = sub.add_parser("guard"); gd.add_argument("action", choices=["on", "off", "status"])
     gd.add_argument("--write-root", action="append"); gd.add_argument("--ttl-min", type=int, default=240); gd.add_argument("--allow-commit", action="store_true")
     ap2 = sub.add_parser("agy-permissions"); ap2.add_argument("action", choices=["check", "apply", "print"])
@@ -2045,6 +2231,10 @@ def main(argv=None):
     if a.cmd == "runlog":
         if a.action == "summary":
             print(json.dumps(runlog_summary(), indent=2)); return 0
+        if a.action == "cost":
+            print(json.dumps(runlog_cost(), indent=2, sort_keys=True)); return 0
+        if a.action != "add":
+            return log_event(a)
         entry = {}
         for key, value in (map(redact, kv.split("=", 1)) for kv in a.kv if "=" in kv):
             entry[key] = "[REDACTED]" if detect_leaks(f"{key}={value}") else value

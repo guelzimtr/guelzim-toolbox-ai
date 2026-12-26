@@ -57,7 +57,7 @@ Restart Claude Code afterwards. Read the [changelog](plugins/3brains/CHANGELOG.m
 To stay on one version, add the marketplace from a release tag instead:
 
 ```
-claude plugin marketplace add https://github.com/guelzimtr/guelzim-toolbox-ai.git#v0.3.0
+claude plugin marketplace add https://github.com/guelzimtr/guelzim-toolbox-ai.git#v0.4.0
 ```
 
 ## Uninstall

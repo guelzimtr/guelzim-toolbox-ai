@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 
+- Guard: Follow folder changes and variable assignments in literal `eval` commands when checking later writes.
 - Track task size, agent usage including retries, gate results, reviews and user outcomes. `b3 runlog cost` reports measured and estimated costs per agent and accepted change.
 
 ## [0.4.0] - 2026-12-26

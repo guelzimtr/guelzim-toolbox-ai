@@ -1055,15 +1055,17 @@ def fallback(cmd, cfg):
     return None
 
 
-def check_shell(cmd, cwd, cfg, depth=0):
+def check_shell(cmd, cwd, cfg, depth=0, state=None):
     global remaining
     if not depth:
         remaining = 4096
     if depth > MAX_DEPTH:
         return "command nesting too deep"
     try:
-        return parse_shell(cmd, cwd, cfg, depth)
+        return parse_shell(cmd, cwd, cfg, depth, state)
     except ParseError:
+        if state is not None:
+            state["cwd"] = "$UNKNOWN"
         return fallback(cmd, cfg)
     except Denied as e:
         return str(e)
@@ -1444,7 +1446,7 @@ def inspect_find(args, cwd, cfg, depth):
     return None
 
 
-def inspect_words(words, cwd, cfg, depth):
+def inspect_words(words, cwd, cfg, depth, state=None):
     if not words:
         return None
     if depth > MAX_DEPTH:
@@ -1460,7 +1462,7 @@ def inspect_words(words, cwd, cfg, depth):
         scripts = [" ".join(args[1:] if args[:1] == ["--"] else args)] if name == "eval" else [
             shell_operand(args)]
         for script in scripts:
-            denied = check_shell(script.replace(LITERAL, "$"), cwd, cfg, depth + 1)
+            denied = check_shell(script.replace(LITERAL, "$"), cwd, cfg, depth + 1, state if name == "eval" else None)
             if denied:
                 return denied
     elif name == "find":
@@ -1563,10 +1565,12 @@ def temporary(match, cwd):
     return os.path.join(cwd, *folder[-1:], template[0])
 
 
-def parse_shell(cmd, cwd, cfg, depth):
-    variables, saved_vars = dict(os.environ), []
-    hidden = False  # whether a command may have set variables unseen, so that a ${NAME:-default} is unsure
-    previous, stack = None, []  # for "cd -" and popd; None and an empty stack mean unknown
+def parse_shell(cmd, cwd, cfg, depth, state=None):
+    if state is None:
+        state = dict(cwd=cwd, previous=None, stack=[], variables=dict(os.environ), hidden=False)
+    cwd, previous, stack = state["cwd"], state["previous"], state["stack"]
+    variables, saved_vars = state["variables"], []
+    hidden = state["hidden"]  # unseen assignments make a ${NAME:-default} unsure
     conditional = False
     i, case_patterns, array = 0, [], False
     # Open groups as [closing word, folders to restore, commands seen inside]: a group's output can feed a shell.
@@ -1682,14 +1686,15 @@ def parse_shell(cmd, cwd, cfg, depth):
                 denied = check_path(source, cwd, cfg, True, read=True)
                 if denied:
                     return denied
+            uncertain = conditional or case_patterns or any(g[0] != ")" for g in groups)
             assignments = words[1:] if words[:1] in (["export"], ["local"], ["readonly"]) else words
             if assignments and all(ASSIGNMENT.match(a) for a in assignments):
                 for assignment in assignments:
                     key, value = assignment.split("=", 1)
-                    uncertain = conditional or case_patterns or any(g[0] != ")" for g in groups)
                     variables[key] = "$" + key if uncertain else value
             conditional = separator in ("||", "|", "|&", "&") or (conditional and separator == "&&")
 
+            direct_eval = words[:1] == ["eval"]
             words, command_cwd = strip_wrappers(words, cwd)
             name = os.path.basename(words[0]) if words else ""
             args = words[1:]
@@ -1712,7 +1717,10 @@ def parse_shell(cmd, cwd, cfg, depth):
                 if groups:
                     groups[-1][2].extend(pipeline)
                 pipeline = []
-            denied = inspect_words(words, command_cwd, cfg, depth)
+            child = None
+            if direct_eval and all("$" not in arg and "`" not in arg for arg in args):
+                child = dict(cwd=cwd, previous=previous, stack=list(stack), variables=variables.copy(), hidden=hidden)
+            denied = inspect_words(words, command_cwd, cfg, depth, child)
             if denied:
                 return denied
             for target in targets:
@@ -1721,6 +1729,20 @@ def parse_shell(cmd, cwd, cfg, depth):
                     return denied
             if name in ("source", ".", "eval", "declare", "typeset", "mapfile", "readarray", "getopts"):
                 hidden = True
+            if child is not None and separator not in ("|", "|&", "&"):
+                if uncertain:
+                    if child["cwd"] != cwd:
+                        cwd = "$UNKNOWN"
+                    if child["previous"] != previous:
+                        previous = None
+                    if child["stack"] != stack:
+                        stack = []
+                    for key in variables.keys() | child["variables"].keys():
+                        if variables.get(key) != child["variables"].get(key):
+                            variables[key] = "$" + key
+                else:
+                    cwd, previous, stack = child["cwd"], child["previous"], child["stack"]
+                    variables = child["variables"]
             if name == "read":
                 variables.update((key, "$" + key) for key in args if key.isidentifier())
             if name == "unset":
@@ -1772,6 +1794,7 @@ def parse_shell(cmd, cwd, cfg, depth):
                 denied = check_shell(script, doc_cwd, cfg, depth + 1)
                 if denied:
                     return denied
+    state.update(cwd=cwd, previous=previous, stack=stack, variables=variables, hidden=hidden)
     return None
 
 

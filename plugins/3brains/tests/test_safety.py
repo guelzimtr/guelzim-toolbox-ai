@@ -1348,6 +1348,24 @@ class TestGuardTables(Base):
         self.table({self.BRANCH: ["git checkout -B main", "git checkout -qB main origin/main", "git switch -C main", "git worktree add -B main ../x"]},
                    ["git checkout -b new", "git checkout -qb new", "git switch -c new", "git worktree add -b new ../x"])
 
+    def test_eval_state(self):
+        self.table({self.OUTSIDE: ["eval 'cd /etc' && touch x", "eval 'cd /etc'; rm -f hosts", "eval cd /etc && touch x",
+                                   """eval "eval 'cd /etc'" && touch x""", "eval 'pushd /etc' && touch x",
+                                   'eval "F=/etc/x"; touch "$F"', "(eval 'cd /etc' && touch x)",
+                                   "cd /etc; eval 'cd src'; cd -; touch x", "pushd /etc; pushd src; eval 'popd'; touch x",
+                                   """D=/etc; eval 'cd "$D"'; touch x"""],
+                    self.UNKNOWN: ["false || eval 'cd /etc'; touch x", "if true; then eval 'cd /etc'; fi; touch x",
+                                   "for i in a; do eval 'cd src'; done; touch x", "while true; do eval 'cd src'; done; touch x",
+                                   "case x in x) eval 'cd src';; esac; touch x", 'false || eval "F=a/x"; touch "$F"',
+                                   'eval true; touch "${B3_UNSET:-a/x}"',
+                                   "cat | eval 'cd src'; touch x", 'cat | eval "F=a/x"; touch "$F"',
+                                   """eval "echo '"; touch x"""]},
+                   ['eval "$(ssh-agent -s)"', 'eval "$(ssh-agent -s)" && touch x', 'eval "$CMD"; touch x',
+                    "eval 'cd src' && ls", "eval 'cd src' && touch x", "(eval 'cd /etc'); touch x",
+                    "eval 'cd /etc' | cat; touch x", "eval 'cd /etc' |& cat; touch x", "eval 'cd /etc' & touch x",
+                    "eval 'echo $HOME' && touch x", "source .venv/bin/activate && touch x", ". activate && touch x",
+                    'eval "X=a/x"; touch "$X"', "eval 'pushd src'; popd; touch x"])
+
     def test_previous_folder_and_stack(self):
         self.table({self.UNKNOWN: ["cd - && touch x", "popd; touch x", "pushd; touch x", "pushd +1; touch x", "(cd src; cd a); cd -; touch x"],
                     self.ROOT: ["pushd build; popd; rm -r .", "cd build; cd -; rm -r ."],

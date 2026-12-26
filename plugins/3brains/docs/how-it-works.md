@@ -19,9 +19,9 @@ Before starting Codex or agy, `b3`:
 
 1. scans the brief for likely credentials and refuses to continue if it finds any;
 2. checks whether the agent is known to be at its usage limit;
-3. for a Codex run that writes code, records the current commit and the content of every modified file.
+3. records Git state for scope checks. Writing runs also renew an active guard.
 
-While the agent works, `b3` prints short progress lines on stderr. When the agent ends, `b3` stops any child processes left in its group, saves the full output in `.3brains/runs/<id>.out` and checks the result.
+While the agent works, `b3` prints short progress lines on stderr. When the agent ends, `b3` stops any child processes left in its group, saves output with matched secrets redacted in `.3brains/runs/<id>.out` and checks the result.
 
 ## What Codex does
 
@@ -29,12 +29,12 @@ Codex implements, fixes findings and can stand in as reviewer.
 
 ```sh
 codex exec --sandbox workspace-write -c 'model_reasoning_effort="<effort>"' -   # implement, remediate
-codex exec --sandbox read-only -c 'model_reasoning_effort="<effort>"' -         # review
+codex exec --sandbox read-only -c 'model_reasoning_effort="<effort>"' -         # review, plan
 ```
 
 - **Input:** the brief, through stdin. `CODEX_MODEL` adds `-m <model>`.
 - **Access:** the Codex sandbox decides what it can touch. `--files` is a separate check made by `b3` afterwards.
-- **Check:** after a run that writes code, even a failed one, `b3` compares file contents and the current commit with the state before. It reports changed files, edits outside the scope and any commit. It does not undo them.
+- **Check:** after a run that writes code, even a failed one, `b3` compares file contents, the current commit, branches and tags with the state before. It reports changed files, edits outside the scope, any commit and moved refs. It does not undo them.
 - **If the state is unknown:** Codex is not started when the state before cannot be recorded. When the state after cannot be checked, the result is an error.
 
 ## What agy does
@@ -42,13 +42,13 @@ codex exec --sandbox read-only -c 'model_reasoning_effort="<effort>"' -         
 agy writes the plan and is asked not to change files.
 
 ```sh
-agy --mode plan -p "<fixed instructions and the brief>"
+agy --mode plan -p "<fixed instructions and absolute file path>"
 ```
 
-- **Input:** the brief, as a command-line argument, so other users of the machine may see it in the process list. `B3_AGY_EXTRA_ARGS` adds more arguments.
+- **Input:** agy gets fixed headless rules and an absolute path in its prompt. It must read the complete private 0600 brief in the main checkout’s `.3brains/runs/` with its built-in viewer. The wrapper removes that copy on exit. A linked worktree needs access to that path. A 10-second `agy --help` check enables a per-session deny list through `--settings` when supported. A NOTE explains missing support or a caller-supplied `--settings` via `B3_AGY_EXTRA_ARGS`. The session rules leave user settings alone.
 - **Fixed instructions:** they list the allowed commands, forbid pipes, redirects, chaining and file writes, and ask for the whole plan in the reply. In a headless run, a command outside the list can end the run without output.
-- **Access:** plan mode and your agy settings decide what it can do. `b3` does not check for changed files after an agy run.
-- **Check:** `b3` rejects permission errors, empty replies, replies that only announce a plan and replies that only name a plan file.
+- **Access:** plan mode and your agy settings decide what it can do. A detected write returns exit 13. Outside Git, read-only calls report `SCOPE_CHECK: UNVERIFIED`. A failed post-run snapshot returns 12.
+- **Check:** `b3` rejects permission errors, empty replies, short replies that say the brief could not be read, replies that only announce a plan and replies that only name a plan file.
 
 `/3brains:3brains-setup` adds these commands to the allow list in your agy settings. Rules you already had stay in place:
 
@@ -56,6 +56,8 @@ agy --mode plan -p "<fixed instructions and the brief>"
 - **files:** `ls`, `pwd`, `tree`, `wc`, `stat`, `file`, `which`, `grep`, `cut`, `nl`, `diff`, `du`, `basename`, `dirname`, `realpath`, `readlink`
 
 These are prefix rules with no path limit, so `grep` or `cut` can read any file you can read, and an option such as `git diff --output=` can write one. `--with-readers` also allows `cat`, `head` and `tail`.
+
+**Run retention defaults to 30 days.** Each run deletes older transcripts (named like `20260101T123456-a1b2c3.out` in `.3brains/runs/`) and older patches in `.3brains/patches/` whose worktree is no longer tracked. `B3_KEEP_RUNS_DAYS` changes the number of days; `0` or a negative value keeps both, and an invalid value means 30. A temporary `.brief` copy left by a killed run is deleted after one day, whatever the setting. The run log and your own briefs stay until you remove them.
 
 ## Timeouts and retries
 
@@ -65,13 +67,13 @@ These are prefix rules with no path limit, so `grep` or `cut` can read any file 
 | medium | 20 min | 7 min |
 | high | 40 min | 15 min |
 
-A temporary failure is retried once, after 30 seconds. A Codex run that writes code is not retried if it already changed files, if its changes cannot be checked, or if it left a process running.
+After a transient failure, the wrapper retries once after 30 seconds only if the snapshot is verifiable and unchanged and the first attempt left no detected detached process.
 
 If a process escapes the agent's group and keeps its output open, `b3` waits at most 5 seconds, keeps the agent's real result and prints `DETACHED_PROCESS`. That process may still be running and changing files.
 
 ## Usage limits and failover
 
-`b3` recognises a limit from the provider's own wording near the end of the output. Failed tests, tracebacks and source lines that mention a limit are ignored. It then stores the limit in `.3brains/limits.json` and does not call that agent again until the reset time. If the message gives no usable time, `b3` assumes 1 hour, or 24 hours for a weekly limit, and prints `RESET_ESTIMATED: true`.
+`b3` recognises a limit from the provider's own wording near the end of the output. Failed tests, tracebacks and source lines that mention a limit are ignored. A limit message also wins over an earlier permission error. It then stores the limit in `.3brains/limits.json` and does not call that agent again until the reset time. If the message gives no usable time, `b3` assumes 1 hour, or 24 hours for a weekly limit, and prints `RESET_ESTIMATED: true`.
 
 | Role | First choice | Substitute |
 |---|---|---|
@@ -86,7 +88,7 @@ The substitute continues from the existing changes. If both are at their limit, 
 A split needs at least two parts with no files in common and an agreed interface between them.
 
 1. `b3` creates one worktree per part, in a folder beside your repository named `<repository>-wt-<part>`. Each starts from your last commit. No branch is created.
-2. Codex and Claude each work in their own worktree.
+2. Codex and Claude each work in their own worktree. A read-only scope check of your main checkout before and after shows whether one of them changed it, or shared git settings, branches or tags.
 3. `b3` collects each part as a patch and checks its files against the agreed scope.
 4. It applies the patches together. If they overlap or do not apply, nothing is applied and one agent redoes that part.
 5. It removes the worktrees, unless they contain edits that were not collected.

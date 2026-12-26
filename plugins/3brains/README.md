@@ -1,4 +1,4 @@
-# 3brains plugin (v0.3.0)
+# 3brains plugin (v0.4.0)
 
 Give Claude Code a development task and let three AI agents share the work: Antigravity (`agy`) plans it, Codex or Claude writes the code, and an independent reviewer checks the result. You get the changes in your working tree, with test results and a review verdict. Nothing is committed or pushed unless you ask.
 

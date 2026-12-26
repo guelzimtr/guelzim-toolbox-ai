@@ -7,7 +7,7 @@
 | Protection | Prevents or detects | When it applies |
 |---|---|---|
 | Guard hook | Prevents commits, pushes, deploys and writes to protected files | Tool calls by Claude and its agents while the guard is on |
-| Scope check | Detects edits outside the agreed files, and commits | After Codex runs that write code |
+| Scope check | Detects edits outside the agreed files, and commits | After every agent run and at Claude scope checks |
 | Codex sandbox | Limits what Codex can write | Every Codex run; enforced by the Codex CLI |
 | agy permissions | Limit the commands agy can run | Every agy run; enforced by the agy CLI |
 | Credential scan | Refuses briefs that look like they contain secrets | Before every Codex or agy call |
@@ -16,31 +16,55 @@ The guard does not see commands that Codex and agy run inside their own processe
 
 ## The guard
 
-Claude turns the guard on before code is written and off at the end of the run. If a run stops unexpectedly, the guard expires after 4 hours. To turn it off yourself, see [Troubleshooting](troubleshooting.md#the-guard-blocks-a-command-you-want-to-run).
+Claude turns the guard on before code is written and off at the end of the run. Writing runs and scope start extend an active guard. The default duration is four hours from the latest renewal. Long individual calls can outlast it. To turn it off yourself, see [Troubleshooting](troubleshooting.md#the-guard-blocks-a-command-you-want-to-run).
 
 While it is on, it blocks:
 
-- **git history:** `commit`, `cherry-pick`, `am`, `merge`, `rebase` and `revert`, unless you authorised commits;
-- **publishing:** `git push`, creating or deleting tags, `gh` commands that create or merge pull requests, create releases, create or delete repositories or start workflows, and deploy or publish commands such as `kubectl apply`, `terraform apply`, `docker push`, `npm publish` and `twine upload`. Authorising commits does not allow these;
+- **git history:** `commit`, `cherry-pick`, `am`, `merge`, `pull`, `rebase` and `revert`, unless you authorised commits;
+- **refs and publishing:** `git push`, tag creation/deletion, `git update-ref`, `git filter-branch`, branch deletion, force, move or forced copy, and deploy or publish commands including `kubectl apply`, `terraform apply`, `docker push`, `npm publish`, `pnpm publish`, `yarn publish`, `yarn npm publish` (including workspaces) and `twine upload`. Commit permission leaves these blocks in place;
+- **GitHub:** while the guard is on, `gh` uses a read-only allow list. It allows bare groups, help, version, search, status, `pr view/list/diff/checks/status`, `issue view/list/status`, `repo view/list`, `run view/list/watch`, `workflow view/list`, `release view/list`, `label list`, `gist view/list` and `auth status` without `--show-token` or `-t`. Help and list aliases (`-h` and `ls`) are allowed. Other commands, including `auth token`, are blocked. `gh api` allows only GET, requires an explicit GET with fields and blocks `--input`;
 - **discarding work:** `git reset --hard`, `git clean -f`, `git restore`, `git stash`, forced checkouts and similar;
 - **remote code:** `curl` or `wget` piped into a shell;
-- **protected files:** `.env`, private keys and credential files, anything in `.git`, `.ssh`, `.aws` or `.gnupg`, and the plugin's own state files;
-- **other locations:** writes outside the repository and its split worktrees. Bash may also write to the system temporary directory.
+- **Git settings and refs:** configuration writes, remote mutations, fetches into local branches, reflog expiry and deletion, `git prune`, immediate garbage collection and selected command-line overrides. The hook looks up unfamiliar Git subcommands as aliases and inspects both Git and shell expansions. It blocks malformed or recursive aliases;
+- **secret reads:** Read, Grep paths and globs, Bash file arguments, input redirects and git objects such as `HEAD:.env` that name credentials. The hook also blocks common curl and wget file uploads, including `curl -T file`, `curl -F x=@file`, `curl -d @file` and `wget --post-file=file`, and `scp` or `rsync` to a remote host. Examples include `.env`, `.env.local`, `credentials.json`, private keys, `.ssh`, `.aws` and `.gnupg`. The hook checks the supplied path and symlink destination. It permits ordinary reads outside the repository, and `.git/HEAD`. The names `.env.example`, `.env.sample`, `.env.template`, `.env.dist` and source files such as `credentials.py` are allowed;
+- **protected writes:** secrets, Git internals, `.3brains.json` (which can set the gate command) and state controls including `.3brains/guard.json` and `.3brains/scopes.json`. Direct file operations require a valid path. Bash checks include redirects, copy and transfer destinations, download outputs, permission changes and common in-place editors. Recursive removal, moving away, `rsync --delete` and `find` with `-delete` or `-exec rm` cannot target a write root or its ancestors, unless `find` has a real name filter. Type, age and depth options, negated names, patterns that match everything and names in another `-o` branch are not real filters. Commands after `find -exec` are checked with the paths they would get, so an unfiltered `find . -type f -exec sed -i ...` is refused in a repository root unless it leaves out `.git`;
+- **other locations:** writes outside the repository and declared split worktrees. Bash may also write to standard device streams and the system temporary directory.
+
+The hook inspects common shell wrappers, shell command strings and package launchers such as `npm exec`, `npx`, `pnpm exec` and `yarn workspace ... exec`. It resolves simple assignments, environment variables, the tracked working directory and plain `$(mktemp)` or `$(mktemp -d)`. Use a literal path when the guard cannot resolve a write target. It refuses write commands behind `xargs`, whose targets come from another program, and relative writes after `cd -` or `popd` when it does not know that folder. It checks brace alternatives, protected names and current wildcard matches, including hidden files. So `cat *` is refused where a `.env` exists, and `cat *.json` is allowed when no match is a secret. Large patterns can exceed the inspection budget and be refused.
+
+**Slow inspections are refused.** Claude Code runs a command when its hook does not answer in time (10 seconds here). While the guard is on, it therefore gives up after 7 seconds and blocks the call with `inspection timed out`. Simplify or split the command.
+
+**The folder of the call matters.** The guard is looked up from the folder of the call, then from the Claude project folder, and for file tools also from the folder of the target file. A call for which none of these leads to a repository with an active guard is not checked. Relative paths are resolved from the folder of the call.
 
 If the guard's state file is damaged, unreadable or a symlink, the strictest rules apply.
 
 ### What the guard cannot catch
 
+The guard recognises the common forms of known commands. A form it does not know can pass, so it catches mistakes but does not confine an agent.
+
 - Commands inside scripts or interpreters, such as `python3 script.py` or `make`.
-- Write targets that contain a variable, such as `echo x > "$FILE"`.
+- Writes by a command it does not know. Only redirects and a list of write commands are checked: `touch`, `tee`, `cp`, `mv`, `ln`, `install`, `rm`, `unlink`, `truncate`, `dd`, `chmod`, `chown`, `sed -i`, `perl -i`, `sort -o`, `mktemp`, `find -delete`, `find -fprint`, `rsync`, `scp`, `curl` and `wget` (with their log, header and cookie files), `tar`, `unzip`, `git rm -r` and `--output` of `git diff`, `log` and `show`. Others, such as `patch` or a code formatter, can write anywhere you can.
+- A folder-wide Grep or recursive search can show a secret file’s contents. The hook checks explicit paths and patterns without walking the whole tree. It allows metadata queries and search terms such as `grep -rn .env docs/`.
+- A read through an unresolved variable can reach a secret when the argument itself gives no clue to its name. The hook cannot predict every expansion, tool default, alias or change to a symlink between inspection and use.
 - Unusual shell syntax that it does not recognise.
 - Anything done while it is off or expired.
 
+The hook protects `.3brains/scopes.json` and other control files from direct writes. A script, interpreter or MCP tool can still modify files outside the commands that the hook sees.
+
 ## The scope check
 
-For Codex runs that write code, `b3` compares the content of modified files before and after, so it also notices edits to files you had already changed. It reports problems and never undoes them.
+Every agent run checks the working tree, including previously dirty files, staged changes, the commit and the symbolic branch. Any detected change during an agy run or a Codex review or plan returns 13. A writing run may change files in scope. These changes always violate the scope, whatever `--files` says:
 
-It does not cover files ignored by git, agy runs, or changes made by other programs during the run.
+- moving HEAD (`HEAD_MOVED`), or creating, moving or deleting a branch, a tag or the stash (`REFS_MOVED`);
+- Git's config, hooks, `info/exclude` and `info/attributes`;
+- hooks from `core.hooksPath` that are outside the repository or ignored by git. Other hook files in the repository follow the scope like any file;
+- ignored credentials.
+
+The report lists paths and ref names, never contents. Another process, or a commit of your own during the run, can cause a violation. So can a `git fetch` or `git pull` that brings new tags: it gives `REFS_MOVED`. Inspect the diff before retrying.
+
+Ignored names include `.env` and its variants except example, sample, template and dist, extensionless credentials and credentials data files, key files and protected rc files. Ignored key and certificate files (`*.pem`, `*.key`, `*.p12`, `*.pfx`, `id_rsa*`, `id_ed25519*`) inside `node_modules`, `.venv`, `venv`, `site-packages`, `vendor` or `target` do not count, because installed packages contain them. Other ignored files and ignored runtime state under `.3brains/` escape this check.
+
+A dirty submodule or an untracked nested repository is reported as one path when its commit or its changed files differ. Large ones are compared in part by file size and time, and ignored files inside them are not checked. Snapshots cannot attribute changes or catch edits undone between checks, delayed writes, or deliberate tampering with the checker. They never roll back edits.
 
 ## Safe to repeat
 
@@ -59,6 +83,11 @@ It does not cover files ignored by git, agy runs, or changes made by other progr
 
 ## Files and permissions
 
+**Run retention defaults to 30 days.** Each run deletes older transcripts (named like `20260101T123456-a1b2c3.out` in `.3brains/runs/`) and older patches in `.3brains/patches/` whose worktree is no longer tracked. `B3_KEEP_RUNS_DAYS` changes the number of days; `0` or a negative value keeps both, and an invalid value means 30. A temporary `.brief` copy left by a killed run is deleted after one day, whatever the setting. The run log and your own briefs stay until you remove them.
+
+Recognised output patterns become `[REDACTED:rule-id]` before storage and display. Patterns miss unfamiliar or transformed secrets. Providers receive briefs and files agents read. Session denies and text hooks cannot confine arbitrary scripts, interpreters or MCP tools.
+
+
 - `.3brains/` is private to your user (mode 0700, files 0600). Files are replaced in one step, and a lock prevents parallel runs from losing updates.
 - `b3` refuses symlinks for its state files, so they cannot redirect a write elsewhere.
 - If your agy settings file is a symlink, `b3` updates the real file and keeps the link and its permissions. It does not modify a file with invalid JSON.
@@ -67,7 +96,7 @@ It does not cover files ignored by git, agy runs, or changes made by other progr
 ## What to check yourself
 
 - **Read the diff** before you commit. Tests and an AI review can both miss problems.
-- **Check `.3brains.json`** before you run gates on code you do not trust. Its `test_cmd` runs in a shell, like an `npm test` script.
+- **Check `.3brains.json` (symlinked configs are refused)** before you run gates on code you do not trust. Its `test_cmd` runs in a shell, like an `npm test` script.
 - **Treat agent output as untrusted.** A file that an agent reads can contain instructions aimed at that agent.
 
 Security reports: [SECURITY.md](../../../SECURITY.md).

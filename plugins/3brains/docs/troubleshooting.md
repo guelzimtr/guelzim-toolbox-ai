@@ -24,6 +24,8 @@ python3 "$B3" guard off
 
 If `.3brains` itself is a symlink, remove the link by hand first.
 
+`inspection timed out` or `could not inspect` means that the command was too long or complex to check: split it, or use literal paths. `cannot verify the write target` means that a variable is unknown: write the path out.
+
 ## agy returns nothing or `PERMISSION_DENIED`
 
 agy tried a command that is not on its allow list, and it cannot ask you in a headless run.
@@ -34,6 +36,8 @@ agy tried a command that is not on its allow list, and it cannot ask you in a he
 Use `--with-readers` only if you accept that agy can then read any file you can read with `cat`, `head` and `tail`.
 
 ## `PREAMBLE_ONLY`, `NO_PLAN_BODY` or `EMPTY_OUTPUT`
+
+A short usage-limit banner alone on stdout, or on stderr when stdout is empty, can produce `LIMIT_REACHED` even on exit 0 for agy and Codex review.
 
 The agent ended without a usable answer. For a plan, Claude retries once and then asks you before planning without agy.
 
@@ -56,19 +60,25 @@ python3 "$B3" limits record codex --seconds 3600 --scope daily
 
 ## Gates report `INCOMPLETE`
 
-No tests ran, or some could not. The `detail` field says why. Set the test command for the project in `.3brains.json`, or pass it once:
+Check each suite in the tests result. A single empty or unavailable suite can make the run incomplete even when another passed. The `detail` field says why. Set the test command for the project in `.3brains.json`, or pass it once:
 
 ```sh
 python3 "$B3" gates --test-cmd "<command>"
 ```
 
+## agy cannot read the brief
+
+Check whether its file viewer can reach the main checkout’s private runs directory from the selected worktree. Check `NOTE` for missing session rules. An empty, incomplete or permission-denied reply needs investigation. Avoid putting credentials in extra arguments.
+
+**Run retention defaults to 30 days.** Each run deletes older transcripts (named like `20260101T123456-a1b2c3.out` in `.3brains/runs/`) and older patches in `.3brains/patches/` whose worktree is no longer tracked. `B3_KEEP_RUNS_DAYS` changes the number of days; `0` or a negative value keeps both, and an invalid value means 30. A temporary `.brief` copy left by a killed run is deleted after one day, whatever the setting. The run log and your own briefs stay until you remove them.
+
 ## The secret gate fails on a test fixture
 
-The scan reads every modified file completely, so it also finds fake keys that were already there. Check that the match really is fake, then split the string in the source, for example `"AKIA" "ABC..."` in Python.
+The built-in scan reports up to 50 locations and rule IDs. It reads each changed text file in full across the repository, so it also finds fake keys that were already there. Check that the match really is fake, then split the string in the source, for example `"AKIA" "ABC..."` in Python.
 
 ## `SCOPE_VIOLATION` (exit 13)
 
-Codex changed a file outside the agreed scope, or made a commit. Nothing was undone. Look at `SCOPE_VIOLATION` and `HEAD_MOVED` in the output, review the diff, then keep or revert those changes yourself.
+Review the paths and HEAD before continuing. A concurrent editor can trigger exit 13, including during review or planning. Check staged changes, ignored credentials, Git configuration, hooks and `.git/info`. `REFS_MOVED` names branches, tags or the stash that changed; your own commit or `git fetch --tags` during the run has the same effect. Use `git diff --cached` for findings marked `(staged)`. A failed final snapshot returns 12. Restore access to Git and inspect partial edits before retrying.
 
 ## `split clean` refuses (exit 3)
 

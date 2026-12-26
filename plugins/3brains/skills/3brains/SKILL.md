@@ -46,7 +46,7 @@ Tell the user in one line whether agy or Claude is planning, or whether the lite
 
 Tell the user in one line who is implementing, the scope and any split worktree ownership.
 
-- Turn the guard on, then implement per the protocol (single implementer or split). Pass effort per the protocol table.
+- Turn the guard on, then implement per the protocol (single implementer or split). Pass effort per the protocol table. For non-split Claude implementation and remediation, run `scope start --files <scopes>` before delegation and `scope check` afterwards, including on failure. Handle exit 13 like a Codex scope violation. For split runs, run `scope start --read-only --name main` before the agents and `scope check --name main` after they finish, before `split apply`.
 - One writer per workspace. Parallel writers only in separate worktrees with disjoint `FILES:`.
 - Prefer incremental, reviewable diffs.
 

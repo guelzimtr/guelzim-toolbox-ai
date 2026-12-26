@@ -1,6 +1,8 @@
 # Changelog
 
-## [Unreleased]
+## [0.4.1] - 2026-12-26
+
+To check when upgrading: with the guard on, `find . -type f -exec sed -i ...` must now leave out `.3brains` as well as `.git`, and `patch`, `mkdir`, `git apply`, `gzip` and `gunzip` cannot write outside the allowed folders.
 
 - Agent runs: Report timeouts with the time limit and retry advice, and record `timed_out` in the run log.
 - Guard: Accept blank arguments in reading commands, such as `tr 'x' ' '` and `cut -d ' '`.

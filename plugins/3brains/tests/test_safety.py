@@ -1405,6 +1405,17 @@ class TestGuardTables(Base):
         self.addCleanup(locked.chmod, 0o700)
         self.table({}, ["find locked -type f -exec grep -l x {} +"])
 
+    def test_blank_arguments(self):
+        self.table({"missing or invalid file path": ["touch ''", "touch ' '", "echo x > ''", "rm ' '"],
+                    self.READ: ["tr x ' ' < .env", "cut -d ' ' -f1 .env", "sort -t ' ' .env"]},
+                   ["cat a | tr 'x' ' '", "cut -d ' ' -f1 a.txt", "sort -t ' ' a.txt", "paste -sd ' ' a.txt", "column -t -s ' ' a.txt",
+                    "tr -d '\\n ' < a.txt", "tr ' ' '\t' < a.txt", 'diff a.txt ""', "grep '' a.txt", "cat a.txt | tr '\n' ' '"])
+        for tool in ("Read", "Write", "Edit"):
+            for path in ("", " "):
+                self.assertEqual(self.hook(tool, {"file_path": path}).returncode, 2, (tool, path))
+        (self.repo / " ").symlink_to(self.repo / ".env")
+        self.table({self.READ: ["cat ' '"]})
+
     def test_eval_state(self):
         self.table({self.OUTSIDE: ["eval 'cd /etc' && touch x", "eval 'cd /etc'; rm -f hosts", "eval cd /etc && touch x",
                                    """eval "eval 'cd /etc'" && touch x""", "eval 'pushd /etc' && touch x",

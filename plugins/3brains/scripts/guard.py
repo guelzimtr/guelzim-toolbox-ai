@@ -220,7 +220,9 @@ def sensitive(path, write, magic=True, mkdir=False):
 
 
 def check_path(raw, cwd, cfg, bash=False, read=False, deleting=False, mkdir=False):
-    if not isinstance(raw, str) or not raw.strip():
+    if bash and read and raw == "":
+        return None  # an empty argument names no file
+    if not isinstance(raw, str) or not (raw.strip() or bash and read):  # a blank one, as in tr x ' ', is checked like any name
         return "missing or invalid file path"
     if bash and not read and (any(c in raw for c in "$\x60") or
                               (not os.path.isabs(raw) and "$" in str(cwd))):

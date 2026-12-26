@@ -114,9 +114,9 @@ def secret_name(name):
             or bool(re.fullmatch(r"credentials(?:\.(?:json|ya?ml|toml|ini|xml|csv|txt|dat|db|conf|env|properties))?", name)))
 
 
-def protected(path):
+def protected(path, mkdir=False):
     return (any(part in SECRET_DIRS for part in path.parts)
-            or secret_name(path.name)
+            or (secret_name(path.name) and not (mkdir and path.name.lower() == "credentials"))
             or path.name in (".3brains", ".3brains.json")
             or (path.parent.name == ".3brains" and path.name in STATE_FILES))
 
@@ -192,11 +192,11 @@ def distinctive(part):
     return bool(re.search(r"(?:^|/)\.[a-z0-9]|cred|id_|\.(?:env|npmrc|pypirc)\b|\.(?:key|pem|p12|pfx)$", part.lower()))
 
 
-def sensitive(path, write, magic=True):
+def sensitive(path, write, magic=True, mkdir=False):
     dirs = SECRET_DIRS if write else SECRET_DIRS - {".git"}
-    if any(part in dirs for part in path.parts) or (write and protected(path)):
+    if any(part in dirs for part in path.parts) or (write and protected(path, mkdir)):
         return True
-    if secret_name(path.name) and (write or path.name.lower() != "credentials" or not path.is_dir()):
+    if secret_name(path.name) and not mkdir and (write or path.name.lower() != "credentials" or not path.is_dir()):
         return True
     if not magic:
         return False
@@ -219,7 +219,7 @@ def sensitive(path, write, magic=True):
     return any(fnmatch.fnmatchcase(n, path.name.lower()) for n in names)
 
 
-def check_path(raw, cwd, cfg, bash=False, read=False, deleting=False):
+def check_path(raw, cwd, cfg, bash=False, read=False, deleting=False, mkdir=False):
     if not isinstance(raw, str) or not raw.strip():
         return "missing or invalid file path"
     if bash and not read and (any(c in raw for c in "$\x60") or
@@ -234,16 +234,18 @@ def check_path(raw, cwd, cfg, bash=False, read=False, deleting=False):
         if denied:
             return denied
     for value in expand_patterns(raw, cwd, read):
-        denied = check_literal(value, cwd, cfg, bash, read, deleting)
+        denied = check_literal(value, cwd, cfg, bash, read, deleting, mkdir=mkdir)
         if denied:
             return denied
 
 
-def check_literal(raw, cwd, cfg, bash, read, deleting, magic=True):
+def check_literal(raw, cwd, cfg, bash, read, deleting, magic=True, mkdir=False):
     joined = os.path.join(cwd, os.path.expanduser(raw))
+    if mkdir and ".3brains" in Path(joined).parts and ".." in Path(joined).parts:
+        return f"blocked write to protected path {joined}"
     path = Path(os.path.abspath(joined))
     real = Path(os.path.realpath(joined))
-    if sensitive(path, not read, magic) or sensitive(real, not read, magic):
+    if sensitive(path, not read, magic, mkdir) or sensitive(real, not read, magic, mkdir):
         if read:
             return f"blocked read of protected path {path}"
         return f"blocked write to protected path {path}"
@@ -555,7 +557,7 @@ RUNNERS = {"uv", "poetry"}  # these start a command only through their "run" sub
 GUARDED = (SHELLS | set(PREFIXES) | set(WRAPPER_VALUES) |
            {"git", "gh", "kubectl", "helm", "terraform", "docker", "npm", "pnpm", "yarn", "twine", "cargo",
             "ansible-playbook", "systemctl", "curl", "wget", "eval", "find", "echo", "printf", "cd",
-            "tee", "cp", "mv", "ln", "install", "rm", "unlink", "truncate", "touch", "dd", "sed", "npx", "pnpx", "bunx", "scp", "rsync", "chmod", "chown", "perl"})
+            "patch", "mkdir", "gzip", "gunzip", "tee", "cp", "mv", "ln", "install", "rm", "unlink", "truncate", "touch", "dd", "sed", "npx", "pnpx", "bunx", "scp", "rsync", "chmod", "chown", "perl"})
 
 
 def prefix_options(args, valued, flags):
@@ -917,13 +919,36 @@ def arrivals(dest, sources, cwd):
 
 
 def write_targets(name, args, cwd):
+    if name == "mkdir":
+        return [v for k, v in split_options(args, "m", {"--mode"}) if not k]
+    if name in ("gzip", "gunzip"):
+        opts = list(split_options(args, "S", {"--suffix"}))
+        if any(k in ("-c", "--stdout", "--to-stdout", "-t", "--test", "-l", "--list") for k, v in opts):
+            return []
+        return [v for k, v in opts if not k]
+    if name == "patch":
+        opts = list(split_options(args, "dorBDFgipVxYz", {"--directory", "--output", "--reject-file", "--input",
+                            "--prefix", "--ifdef", "--fuzz", "--get", "--strip", "--version-control", "--debug",
+                            "--basename-prefix", "--suffix", "--quoting-style", "--read-only"}))
+        if any(k in ("--dry-run", "-C", "--check") for k, v in opts):
+            return []
+        dirs = [v for k, v in opts if k in ("-d", "--directory")]
+        original = next((v for k, v in opts if not k), ".")
+        files = [v for k, v in opts if k in ("-o", "--output", "-r", "--reject-file") and v != "-"]
+        return dirs + [os.path.join(dirs[-1], v) for v in files + [original]] if dirs else files + [original]
     if name == "git":
         cmd, where = git_command(args, cwd)
+        if cmd and cmd[0] == "apply":
+            opts = list(split_options(cmd[1:], "pC", {"--directory", "--include", "--exclude", "--whitespace", "--build-fake-ancestor"}))
+            flags = {k for k, v in opts}
+            if "--apply" not in flags and flags & {"--check", "--stat", "--numstat", "--summary"}:
+                return []
+            return [where] + [os.path.join(where, v) for k, v in opts if k == "--directory"]
         if cmd and cmd[0] in ("diff", "log", "show"):
             return [os.path.join(where, a.partition("=")[2] or following)
                     for a, following in zip(cmd, cmd[1:] + ["$"]) if a.partition("=")[0] == "--output"]
         if cmd and cmd[0] == "rm" and short_flag(cmd, "r") and "--cached" not in cmd:
-            return [os.path.join(where, p) for p in operands(cmd[1:])]
+            return [Removed(os.path.join(where, p)) for p in operands(cmd[1:])]
     if name == "tar":
         args = tar_options(args)
         if tar_extracts(args):
@@ -1521,10 +1546,12 @@ def inspect_words(words, cwd, cfg, depth, state=None):
             return "blocked file upload"
         targets.extend(downloads(name, args))
     deleting = name == "rm" and (short_flag(args, "r") or short_flag(args, "R") or "--recursive" in args)
-    if (name == "rsync" and any(a.startswith("--del") for a in args)) or name == "git":
+    if name == "rsync" and any(a.startswith("--del") for a in args):
         deleting = True
+    if targets and name in ("patch", "git") and any(STDIN in a for a in args):
+        return UNKNOWN
     for target in targets:
-        denied = check_path(target, cwd, cfg, bash=True, deleting=deleting or isinstance(target, Removed))
+        denied = check_path(target, cwd, cfg, bash=True, deleting=deleting or isinstance(target, Removed), mkdir=name == "mkdir")
         if denied:
             return denied
     return None

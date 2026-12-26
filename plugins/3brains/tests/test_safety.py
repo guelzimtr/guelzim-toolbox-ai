@@ -1375,6 +1375,27 @@ class TestGuardTables(Base):
                     "pushd build; (popd; ls); popd; touch x", 'cd build && cd "$OLDPWD" && touch x', "cd -- src; touch x",
                     "cd - ; touch /tmp/x", "pushd src; pushd; touch x"])
 
+    def test_patch_and_directory_writes(self):
+        self.table({self.OUTSIDE: ["patch -p1 -d /etc < f", "patch -p1 --directory=/etc < f", "patch -o /etc/x a/x.txt < f",
+                                   "patch -r /etc/r < f", "cd /etc && patch -p1 < f", "patch -fiCheck /etc/x",
+                                   "patch -d src -o ../../../../etc/x a/x.txt", "mkdir -p /etc/x",
+                                   "git -C /etc apply p.patch", "git apply --directory=/etc p.patch",
+                                   "git -C /etc apply --stat --apply p.patch"],
+                    self.READ: ["patch .env < f", "patch -d src ../.env", "patch -p1 --reject-file=.env"],
+                    self.WRITE: ["mkdir .git/x", "mkdir .3brains/../../x"],
+                    self.UNKNOWN: ["ls | xargs patch -p1", "ls | xargs mkdir", "ls | xargs git apply"]},
+                   ["patch -p1 < fix.patch", "patch -p1 -i fix.patch", "patch -p1 -d src < f", "patch --dry-run -d /etc < f",
+                    "patch a/x.txt /tmp/fix.patch", "patch -r - -p1 < f", "patch -C -d /etc", "patch --check -d /etc",
+                    "mkdir -p a/b/c", "mkdir -p src/credentials", "mkdir -m 700 a/k", "mkdir -p /tmp/work",
+                    "git apply p.patch", "git apply --check p.patch", "git apply --stat /tmp/p.patch",
+                    "git -C /etc apply --numstat p.patch", "git -C /etc apply --summary p.patch"])
+
+    def test_compression_writes(self):
+        self.table({self.OUTSIDE: ["gzip /etc/x", "gunzip /etc/x.gz", "gzip -Sct /etc/x", "gunzip --suffix=.gz /etc/x.gz"],
+                    self.UNKNOWN: ["ls | xargs gzip", "ls | xargs gunzip"]},
+                   ["gzip a/x.txt", "gzip -c /var/log/app.log", "gunzip -t /var/log/x.gz", "gzip --stdout /etc/x",
+                    "gunzip --to-stdout /etc/x.gz", "gzip --test /etc/x.gz", "gunzip -l /etc/x.gz", "gzip --list /etc/x.gz"])
+
     def test_xargs_targets(self):
         self.table({self.UNKNOWN: ["find /etc -type f | xargs rm -f", "echo /etc/x | xargs -I{} rm -f {}", "ls | xargs -0 -n1 rm", "ls | xargs -i rm {}",
                                    "ls | xargs -I % cp a/x.txt %", "ls | xargs sed -i s/a/b/", "ls | xargs touch", "ls | xargs sh -c 'rm \"$@\"' _",

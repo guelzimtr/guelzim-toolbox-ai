@@ -1128,6 +1128,17 @@ class TestGuardTables(Base):
                    ["mkdir -p a && cd a && cd .. && touch x", 'cd "$X" && cd .. && ls'])
 
     def test_unfiltered_find_reaches_git(self):
+        self.table({"-not -path './.3brains/*'": [
+                    "find . -type f -not -path './.git/*' -exec sed -i s/a/b/ {} +",
+                    "find . -path ./.git -prune -o -type f -exec sed -i s/a/b/ {} +",
+                    "find . -type f -not -path '*/.git/*' -exec sed -i s/a/b/ {} +",
+                    "find . -type f -not -path '*.git*' -exec sed -i s/a/b/ {} +",
+                    "find . -type f -not -path '*.git/*' -exec sed -i s/a/b/ {} +",
+                    "find . -type f -not -regex '.*/\\.git/.*' -exec sed -i s/a/b/ {} +",
+                    "find . -name .git -prune -o -type f -exec sed -i s/a/b/ {} +",
+                    "find . -type f -not -path './.git/*' -execdir sed -i s/a/b/ {} +",
+                    "find . -type f -not -path './.git/*' -not -name .3brains -exec chmod 600 {} +",
+                    "find . -path ./.git -prune -o -not -name .3brains -type f -exec sed -i s/a/b/ {} +"]})
         self.table({"protected path": ["find . -type f -exec sed -i s/a/b/ {} +", "find . -type f -exec chmod 600 {} +",
                                        "find . -type f -exec sed -i 's/api.github.com/x.test/g' {} +",
                                        "find . -type f -exec sed -i 's#old/app.git#new/app.git#g' {} +",
@@ -1137,15 +1148,32 @@ class TestGuardTables(Base):
                                        "find . -type f -not -path ./.git -exec sed -i s/a/b/ {} +"],
                     "blocked deletion": ["find . -name '*.*' -delete", "find . -regex '.+' -delete", "find . -name '\\.*' -delete"]},
                    ["find a -type f -exec sed -i s/a/b/ {} +", "find . -type f -exec grep -l x {} +",
-                    "find . -type f -not -path './.git/*' -exec sed -i s/a/b/ {} +",
-                    "find . -path ./.git -prune -o -type f -exec sed -i s/a/b/ {} +",
-                    "find . -type f -not -path '*/.git/*' -exec sed -i s/a/b/ {} +",
-                    "find . -type f -not -path '*.git*' -exec sed -i s/a/b/ {} +",
-                    "find . -type f -not -path '*.git/*' -exec sed -i s/a/b/ {} +",
-                    "find . -type f -not -regex '.*/\\.git/.*' -exec sed -i s/a/b/ {} +",
-                    "find . -name .git -prune -o -type f -exec sed -i s/a/b/ {} +",
+                    "find . -type f -not -path './.git/*' -not -path './.3brains/*' -exec sed -i s/a/b/ {} +",
+                    "find . -path ./.git -prune -o -path ./.3brains -prune -o -type f -exec sed -i s/a/b/ {} +",
+                    r"find . \( -name .git -o -name .3brains \) -prune -o -type f -exec sed -i s/a/b/ {} +",
+                    "find . -name '*.py' -exec sed -i s/a/b/ {} +",
+                    "find . -maxdepth 0 -exec chmod 600 {} +",
                     "find . -maxdepth 1 -type f -exec sed -i s/a/b/ {} +",
                     "find . -name '*~' -delete", "find . -name '._*' -delete"])
+
+    def test_find_state_below_start(self):
+        cmd = "find a -type f -exec chmod 600 {} +"
+        state = self.repo / "a/.3brains"
+        state.mkdir()
+        (state / "notes").touch()
+        self.table({}, [cmd])
+        (state / ".lock").touch()
+        self.table({self.WRITE: [cmd]})
+        cfg = self.repo / ".3brains/guard.json"
+        data = json.loads(cfg.read_text())
+        nested = self.repo / "a/sub"
+        nested.mkdir()
+        state.rename(nested / ".3brains")
+        data["write_roots"].append(str(nested))
+        cfg.write_text(json.dumps(data))
+        self.table({self.WRITE: [cmd]})
+        (self.repo / "b/.3brains").symlink_to(state)
+        self.table({self.WRITE: ["find b -type f -exec chmod 600 {} +"]})
 
     def test_perl_modules_are_not_in_place_edits(self):
         self.table({"outside": ["perl -pi -e s/a/b/ /etc/x"]},

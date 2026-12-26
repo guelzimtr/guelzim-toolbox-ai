@@ -1357,7 +1357,7 @@ FIND_VALUES = set("""-amin -anewer -atime -cmin -cnewer -ctime -fstype -gid -gro
 
 
 def find_expression(args):
-    """Return the starting paths and [(action, its arguments, patterns that limit it)].
+    """Return the starting paths and [(action, its arguments, patterns that limit it, pruned patterns)].
 
     Only patterns that must match before the action count: not negated ones, nor those of another -o branch.
     """
@@ -1368,6 +1368,7 @@ def find_expression(args):
     starts, actions = args[:count] or ["."], []
     # per open group: patterns required outside, patterns of finished branches, current branch, whether it is negated
     frames, negated = [([], [], [], False)], False
+    pruned = set()
     it = iter(args[count:])
     for arg in it:
         outer, done, branch, _ = frames[-1]
@@ -1387,17 +1388,19 @@ def find_expression(args):
             pattern = (arg, next(it, "") if arg != "-empty" else "")
             if not negated:
                 branch.append(pattern)
+        elif arg == "-prune" and not negated and not any(frame[3] for frame in frames):
+            pruned.update(outer + branch)
         elif arg in ("-exec", "-execdir", "-ok", "-okdir"):
             command = []
             for word in it:
                 if word == ";" or (word == "+" and command[-1:] == ["{}"]):
                     break
                 command.append(word)
-            actions.append((arg, command, outer + branch))
+            actions.append((arg, command, outer + branch, pruned.copy()))
         elif arg == "-delete":
-            actions.append((arg, [], outer + branch))
+            actions.append((arg, [], outer + branch, set()))
         elif arg in ("-fprint", "-fprint0", "-fls", "-fprintf"):
-            actions.append((arg, [next(it, "$")], []))
+            actions.append((arg, [next(it, "$")], [], set()))
             if arg == "-fprintf":
                 next(it, None)
         elif arg in FIND_VALUES or re.fullmatch(r"-newer[aBcm][aBcmt]", arg):
@@ -1423,20 +1426,32 @@ def find_samples(start, patterns):
     return samples or [start], not samples
 
 
-def skips_git(args):
-    """True when a find pattern names .git, or the depth keeps find out of it. A positive .git pattern is refused before."""
+def skips_folder(args, pruned, folder):
     pairs = list(zip(args, args[1:]))
     if ("-maxdepth", "0") in pairs or (("-maxdepth", "1") in pairs and ("-type", "f") in pairs):
         return True
     # Without -prune, only a path pattern that covers the contents keeps find out.
-    return any(a in FIND_PATTERNS and re.search(r"(?:^|[/\\*])\.git(?:$|[/*])", b)
-               and ("-prune" in args or (a not in ("-name", "-iname") and re.search(r"\.git(?:/.*)?\*$", b)))
+    name = re.escape(folder)
+    return any(a in FIND_PATTERNS and re.search(r"(?:^|[/\\*])" + name + r"(?:$|[/*])", b)
+               and ((a, b) in pruned or (a not in ("-name", "-iname") and re.search(name + r"(?:/.*)?\*$", b)))
                for a, b in pairs)
+
+
+def find_state(start, cfg):
+    for root in [start, *map(Path, cfg["write_roots"])]:
+        if root != start and start not in root.parents:
+            continue
+        state = root / ".3brains"
+        if state.is_symlink():
+            return state
+        for name in STATE_FILES:
+            if os.path.lexists(state / name):
+                return state / name
 
 
 def inspect_find(args, cwd, cfg, depth):
     starts, actions = find_expression(args)
-    for action, command, patterns in actions:
+    for action, command, patterns, pruned in actions:
         patterns = [(kind, p.replace(LITERAL, "$").replace(".*", "*").replace("\\", "") if "regex" in kind else p)
                     for kind, p in patterns]
         if any(kind != "-empty" and sensitive(Path(p.lower()), action == "-delete") for kind, p in patterns):
@@ -1457,9 +1472,15 @@ def inspect_find(args, cwd, cfg, depth):
             if action in ("-execdir", "-okdir"):
                 where = os.path.join(cwd, os.path.expanduser(start))
                 samples = [os.path.join(cwd, os.path.expanduser(sample)) for sample in samples]
-            git = os.path.join(cwd, os.path.expanduser(start), ".git")
-            if everything and not skips_git(args) and os.path.lexists(git):
+            base = Path(os.path.abspath(os.path.join(cwd, os.path.expanduser(start))))
+            git = base / ".git"
+            if everything and not skips_folder(args, pruned, ".git") and os.path.lexists(git):
                 samples.append(os.path.join(git, "config"))  # a writing command would reach it
+            state = None
+            if everything and not skips_folder(args, pruned, ".3brains"):
+                state = find_state(base, cfg)
+                if state:
+                    samples.append(str(state))
             for sample in samples:
                 spend()
                 nested, folder = strip_wrappers([word.replace("{}", sample) for word in command], where)
@@ -1467,6 +1488,8 @@ def inspect_find(args, cwd, cfg, depth):
                     nested = ["rm", "-r", *nested[1:]]  # it reaches every file below, as -delete does
                 denied = inspect_words(nested, folder, cfg, depth + 1)
                 if denied:
+                    if state and sample == str(state) and denied.startswith("blocked write to protected path"):
+                        return denied + ". Add -not -path './.3brains/*' before the action."
                     return denied
     return None
 

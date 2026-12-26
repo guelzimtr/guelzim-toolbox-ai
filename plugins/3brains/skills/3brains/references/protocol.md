@@ -4,6 +4,8 @@ Single source for the 3brains and 3brains-lite workflows. Mechanics live in `scr
 
 Resolve `B3` once per session: the plugin root is two levels above this skill's base directory, so `B3="<skill base dir>/../../scripts/b3.py"`. Invoke with `python3 "$B3" ...`. Run it from the target repository.
 
+After sizing, create one task with `python3 "$B3" runlog task --class S|M|L` (full mode uses L). Pass the returned `--task ID --round N` to every `run` and `gates`, starting at 0 and incrementing for rework. Record each Claude subagent with `runlog usage --task ID --role ROLE --tokens N --round N` only when the Agent tool reports tokens. Never guess. Record every verdict with `runlog review --task ID --verdict VERDICT --round N`. Use `runlog outcome --task ID --result accepted|rejected|reverted` only when the user accepts, rejects or reverts the change. Finishing a run does not imply acceptance.
+
 ## 1. Roles and how each is invoked
 
 | Role | Invocation |
@@ -41,7 +43,7 @@ For every read-only run, review any reported change as a scope violation. Anothe
 
 The reviewer never runs below sonnet. Set the Agent tool `model` parameter accordingly.
 
-Escalation: if validation fails twice, or a remediation cycle fails, raise effort one level and the Claude model one tier, once. Log it: `python3 "$B3" runlog add --kv event=escalate reason=<text>`.
+Escalation: if validation fails twice, or a remediation cycle fails, raise effort one level and the Claude model one tier, once. Log it: `python3 "$B3" runlog add --kv event=escalate reason=validation|remediation`.
 
 ## 3. Guard
 

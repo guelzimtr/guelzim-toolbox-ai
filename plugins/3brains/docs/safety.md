@@ -83,6 +83,8 @@ A dirty submodule or an untracked nested repository is reported as one path when
 
 ## Files and permissions
 
+**Task history.** The main checkout’s `.3brains/runs/runs.jsonl` holds IDs, timestamps, classifications, agent settings, counts, timings, gate names and outcomes. Automatic measurements omit briefs, replies, paths, commands and gate details. Legacy `runlog add --kv` accepts arbitrary redacted fields, so keep sensitive text out of it. The log is never pruned. To erase all history and invalidate task IDs, run `rm .3brains/runs/runs.jsonl` from the main checkout between runs.
+
 **Run retention defaults to 30 days.** Each run deletes older transcripts (named like `20260101T123456-a1b2c3.out` in `.3brains/runs/`) and older patches in `.3brains/patches/` whose worktree is no longer tracked. `B3_KEEP_RUNS_DAYS` changes the number of days; `0` or a negative value keeps both, and an invalid value means 30. A temporary `.brief` copy left by a killed run is deleted after one day, whatever the setting. The run log and your own briefs stay until you remove them.
 
 Recognised output patterns become `[REDACTED:rule-id]` before storage and display. Patterns miss unfamiliar or transformed secrets. Providers receive briefs and files agents read. Session denies and text hooks cannot confine arbitrary scripts, interpreters or MCP tools.

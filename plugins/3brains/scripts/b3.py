@@ -26,13 +26,15 @@ import time
 import uuid
 from pathlib import Path
 
+from guard import SECRET_BASENAMES, load_cfg, secret_name
+
 try:
     import fcntl
 except ImportError:
     fcntl = None
 
 UTC = dt.timezone.utc
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 
 EXIT_OK, EXIT_REFUSED, EXIT_LIMIT, EXIT_TRANSIENT, EXIT_ERROR, EXIT_SCOPE, EXIT_CONFLICT, EXIT_PERMISSION, EXIT_INCOMPLETE = 0, 3, 10, 11, 12, 13, 14, 15, 16
 
@@ -56,8 +58,8 @@ def parse_iso(s):
     return t.astimezone(UTC)
 
 
-def sh(cmd, cwd=None, timeout=120, check=False, input_text=None):
-    p = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout, input=input_text)
+def sh(cmd, cwd=None, timeout=120, check=False, input_text=None, env=None):
+    p = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout, input=input_text, env=env)
     if check and p.returncode != 0:
         raise RuntimeError(f"{' '.join(cmd)} failed: {p.stderr.strip() or p.stdout.strip()}")
     return p
@@ -208,14 +210,52 @@ def read_json(path, default):
 
 
 # ------------------------------------------------------------ secret scan
+PRIVATE_HEADER = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----")
 LEAK_RULES = [
-    ("aws-access-key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
-    ("private-key", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")),
+    ("aws-access-key", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")),
+    ("private-key", PRIVATE_HEADER),
+    ("github-pat", re.compile(r"\bgithub_pat_[A-Za-z0-9_]{22,}\b")),
+    ("google-key", re.compile(r"\bAIza[\w-]{35}(?![\w-])")),
     ("github-token", re.compile(r"\bgh[pousr]_[A-Za-z0-9]{36,}\b")),
     ("slack-token", re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b")),
     ("api-key-sk", re.compile(r"\bsk-[A-Za-z0-9_-]{24,}\b")),
-    ("assigned-secret", re.compile(r"(?i)\b(password|passwd|secret|api[_-]?key|token)\b\s*[:=]\s*['\"][^'\"\s]{8,}['\"]")),
+    # A name starts only where a run of name characters starts, and spaces are bounded: this keeps the search linear.
+    # Other keys (cache_key, sort_key) and a bare token often hold ordinary words, so such values do not count for them.
+    # A value of letters only, in any case, is ordinary for these keys. For a token it must be lowercase.
+    ("assigned-secret", re.compile(
+        r"""(?i)(?<![\w-])(?:(?:[\w-]*[_-])?(?:password|passwd|secret|api[_-]?key"""
+        r"""|(?:access|account|auth|client|encryption|master|private|secret|service|signing|ssh|deploy|session|webhook|license)[_-]key)|[\w-]*[_-]token"""
+        r"""|token(?!['"]?\s{0,20}[:=]\s{0,20}['"](?-i:[a-z]+(?:[_.:/-][a-z]+)*)['"])"""
+        r"""|[\w-]*[_-]key(?!['"]?\s{0,20}[:=]\s{0,20}['"](?:[a-z]+|\d{1,3})(?:[_.:/-](?:[a-z]+|\d{1,3}))*['"]))\b"""
+        r"""\s{0,20}['"]?\s{0,20}[:=]\s{0,20}['"][^'"\s]{8,}['"]""")),
+    ("env-secret", re.compile(r"(?m)^[ \t]*(?:export[ \t]+)?(?=[A-Z])[A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD)[ \t]*=[ \t]*"
+                              r"(?=[\w.+~-]*[0-9])(?=[\w.+~-]*[a-zA-Z])[a-zA-Z0-9_.+~-]{12,}(?=[ \t]*(?:#|$|\r))")),
 ]
+
+
+def redact(text):
+    # Consume complete blocks first. For a cut-off block stop at ordinary prose.
+    parts, pos = [], 0
+    for header in PRIVATE_HEADER.finditer(text):
+        if header.start() < pos:
+            continue
+        parts.extend((text[pos:header.start()], "[REDACTED:private-key]"))
+        pos = header.end()
+        end = header.group().replace("BEGIN", "END")
+        stop = text.find(end, pos)
+        if stop >= 0:
+            pos = stop + len(end)
+        else:
+            pos = re.compile(r"(?:[ \t]*\r?\n(?:[A-Za-z0-9+/=_-]+|(?:Version|Comment):[^\n]*|[ \t]*)(?=\r?\n|$))*").match(text, pos).end()
+    text = "".join(parts) + text[pos:]
+    for name, rx in LEAK_RULES:
+        text = rx.sub("[REDACTED:" + name + "]", text)
+    return text
+
+
+def error_line(error):
+    """One line for a status field: redacted first, so that cutting cannot leave part of a secret."""
+    return " ".join(redact(str(error)).split())[:300]
 
 
 def detect_leaks(text):
@@ -277,13 +317,36 @@ PREAMBLE_RE = re.compile(r"(?i)^(i'll|i will|i'm going to|i am going to|i need t
 STRUCT_RE = re.compile(r"(?m)^\s*(#{1,6} |[-*] |\d+[.)] |```)")
 
 
+def is_short(text):
+    """A few lines without structure: a remark, not a plan or a review."""
+    t = text.strip()
+    return bool(t) and len(t) < 400 and len(t.splitlines()) <= 3 and not STRUCT_RE.search(t)
+
+
 def is_preamble_only(text):
     """True when an agent replied with only a short announcement ("I'll check ... before drafting the plan")."""
-    t = (text or "").strip()
-    return bool(t) and len(t) < 400 and len(t.splitlines()) <= 3 and bool(PREAMBLE_RE.match(t)) and not STRUCT_RE.search(t)
+    return is_short(text or "") and bool(PREAMBLE_RE.match(text.strip().replace("\u2019", "'")))
 
 
 PERM_RE = re.compile(r"cannot prompt|auto-?denied|permission[^\n]{0,30}denied|dangerously-skip-permissions|required (?:a|the) \"?\w+\"? permission", re.I)
+
+
+def final_lines(text):
+    return [line for line in text.splitlines() if line.strip()][-FINAL_LINES:]
+
+
+def last_match(lines, rx):
+    """Index of the last provider message matching rx, or None."""
+    return next((i for i in range(len(lines) - 1, -1, -1) if rx.search(lines[i]) and not NOISE_RE.search(lines[i])), None)
+
+
+def permission_line(text):
+    """The permission error near the end of a stream, or "" when there is none or a later line reports a limit."""
+    lines = final_lines(text)
+    at = last_match(lines, PERM_RE)
+    if at is None or any(last_match(lines[at + 1:], rx) is not None for rx in (STRONG_RE, RATE_RE)):
+        return ""
+    return lines[at].strip()
 
 
 def clock_seconds(m, current=None):
@@ -338,18 +401,18 @@ def classify(text, code=1, timed_out=False):
     """Return dict(kind=OK|LIMIT|TRANSIENT|ERROR, scope, reset_seconds, rate_limited, raw)."""
     if code == 0 and not timed_out:
         return {"kind": "OK", "scope": "unknown", "reset_seconds": None, "rate_limited": False, "raw": ""}
-    lines = [line[:2000] for line in text.splitlines() if line.strip()][-FINAL_LINES:]
-
-    def find(rx):
-        """Index of the last provider message matching rx, or None."""
-        return next((i for i in range(len(lines) - 1, -1, -1)
-                     if rx.search(lines[i]) and not NOISE_RE.search(lines[i])), None)
-
-    strong, rate, server = (find(rx) is not None for rx in (STRONG_RE, RATE_RE, SERVER_RE))
-    at = next((i for i in map(find, (STRONG_RE, RATE_RE, SERVER_RE)) if i is not None), None)
+    lines = final_lines(text)
+    found = [last_match(lines, rx) for rx in (STRONG_RE, RATE_RE, SERVER_RE)]
+    strong, rate, server = (i is not None for i in found)
+    at = next((i for i in found if i is not None), None)
     # the reset time belongs to the message: same line or the few after it
     message = "" if at is None else "\n".join(lines[at:at + 4])
-    raw = "" if at is None else lines[at].strip()[:300]
+    raw = ""
+    if at is not None:
+        safe = redact(text).splitlines()
+        rx = STRONG_RE if strong else RATE_RE if rate else SERVER_RE
+        raw = next((line.strip()[:300] for line in reversed(safe)
+                    if rx.search(line) and not NOISE_RE.search(line)), "[REDACTED]")
     secs = parse_reset_seconds(message)
     low = message.lower()
     scope = "unknown"
@@ -371,8 +434,24 @@ def classify(text, code=1, timed_out=False):
     return {"kind": kind, "scope": scope, "reset_seconds": secs, "rate_limited": bool(rate or strong), "raw": raw}
 
 
-def classify_run(err, out, code, timed_out):
+def classify_run(err, out, code, timed_out, reply_required=False):
     """Classify each stream on its own, so that one cannot push out or colour a message in the other."""
+    if reply_required and code == 0 and not timed_out:
+        reply = out if out.strip() else err
+        if len(reply) < 400 and "`" not in reply and not STRUCT_RE.search(reply):
+            lines = [line.strip() for line in reply.splitlines() if line.strip()]
+            if 1 <= len(lines) <= 4 and not any(NOISE_RE.search(line) for line in lines):
+                first = re.sub(r"^(?:Error:\s*)?(?:(?:You(?: have|['\u2019]ve| are)?|Your|Individual)\s+|\d+-)?", "", lines[0], flags=re.I)
+                match = STRONG_RE.match(first)
+                if match:
+                    # The strong pattern stops at "credit" or "quota" in compound limits.
+                    lines[0] = re.sub(r"^(?: limits?\b)?[ .,:;!-]*", "", first[match.end():], flags=re.I)
+                follow = r"(?:please )?(?:resets?|upgrade|visit(?= https?://)|retry(?=\s+(?:later|after|in|at)\b|(?:\s*[.!?])?$)|try again|wait|available again|check your plan|increase your)\b(?:[^.!?]|[.!?](?=\S))*[.!?]?"
+                if match and all(re.fullmatch(follow, line, re.I)
+                                 for line in lines if line):
+                    verdict = classify(reply, 1)
+                    if verdict["kind"] == "LIMIT":
+                        return verdict
     order = ("LIMIT", "TRANSIENT", "ERROR", "OK")
     return min((classify(text, code, timed_out) for text in (err, out)), key=lambda v: order.index(v["kind"]))
 
@@ -394,7 +473,7 @@ def limits_record(agent, secs, scope, raw, cwd=None):
     path = limits_path(cwd)
     with state_lock(path.parent):
         data = read_state_json(path, {})
-        data[agent] = {"until": iso(now() + dt.timedelta(seconds=secs)), "scope": scope, "raw": raw, "recorded": iso(now()),
+        data[agent] = {"until": iso(now() + dt.timedelta(seconds=secs)), "scope": scope, "raw": redact(raw), "recorded": iso(now()),
                        "estimated": estimated}
         write_json_atomic(path, data)
     return data[agent]
@@ -456,22 +535,17 @@ def runlog_summary(cwd=None):
 
 
 # ---------------------------------------------------------------- git status
-def porcelain(cwd):
-    p = sh(["git", "status", "--porcelain", "--untracked-files=all"], cwd=cwd, timeout=60)
-    out = {}
-    for line in p.stdout.splitlines():
-        if len(line) > 3:
-            out[line[3:].strip().strip('"')] = line[:2]
-    return out
-
-
-def fingerprint(path):
-    """Content identity of a path: symlink target, or executable bit plus SHA-256. None if missing or not a file."""
+def fingerprint(path, content=True):
+    """Identity of a path: symlink target, or executable bit plus SHA-256 (metadata only without content).
+    None if missing or not a file."""
     try:
         if path.is_symlink():
             return "link:" + os.readlink(path)
         if not path.is_file():
             return None
+        if not content:
+            st = path.lstat()
+            return f"metadata:{st.st_mode:o}:{st.st_size}:{st.st_mtime_ns}:{st.st_ctime_ns}"
         h = hashlib.sha256()
         with open(path, "rb") as f:
             for chunk in iter(lambda: f.read(1 << 20), b""):
@@ -489,26 +563,95 @@ def git_paths(args, cwd):
     """NUL-separated git output as a list. Raises on failure: an unreadable state must not look like a clean one."""
     p = subprocess.run(["git", "--no-optional-locks", *args], cwd=cwd, capture_output=True, timeout=60)
     if p.returncode != 0:
-        raise RuntimeError(f"git {args[0]} failed: {os.fsdecode(p.stderr).strip()[:300]}")
+        raise RuntimeError(f"git {args[0]} failed: {error_line(os.fsdecode(p.stderr))}")
     return os.fsdecode(p.stdout).split("\0")
 
 
-def dirty_snapshot(cwd):
-    """Map each dirty path (relative to the repo root) to (git status, content fingerprint).
-
-    Status codes alone cannot show an edit to a file that was already dirty.
-    """
-    root = repo_root(cwd)
-    out, items = {}, iter(git_paths(["status", "--porcelain", "-z", "--untracked-files=all"], cwd))
+def status_paths(cwd):
+    items = iter(git_paths(["status", "--ignore-submodules=none", "--porcelain", "-z", "--untracked-files=all"], cwd))
     for item in items:
-        if len(item) <= 3:
+        if len(item) > 3:
+            old = next(items, "") if "R" in item[:2] or "C" in item[:2] else ""
+            yield item[:2], item[3:], old
+
+
+NESTED_FILES = 2000  # files read in full in nested repositories; the rest are compared by size and time
+NESTED_DEPTH = 4
+
+
+def nested_fingerprint(path, budget, depth):
+    """Commit and changes of a dirty submodule or an untracked repository. None for an ordinary directory."""
+    if not os.path.exists(path / ".git") or os.path.realpath(repo_root(path)) != os.path.realpath(path):
+        return None
+    head = sh(["git", "rev-parse", "--verify", "-q", "HEAD"], cwd=path, timeout=20).stdout.strip()
+    changes = dirty_snapshot(path, budget, depth + 1) if depth < NESTED_DEPTH else list(status_paths(path))
+    state = json.dumps([head, changes], sort_keys=True)
+    return "repository:" + hashlib.sha256(state.encode()).hexdigest()
+
+
+def dirty_snapshot(cwd, budget=None, depth=0):
+    """Include both sides of renames and fingerprint even previously dirty files."""
+    root = repo_root(cwd)
+    budget = [NESTED_FILES] if budget is None else budget
+
+    def identity(path):
+        if os.path.isdir(path) and not os.path.islink(path):
+            return nested_fingerprint(path, budget, depth)
+        budget[0] -= depth > 0
+        return fingerprint(path, budget[0] >= 0)
+
+    dirty = {rel: [status, identity(root / rel)]
+             for status, dest, old in status_paths(cwd) for rel in (dest, old) if rel}
+    if any(v[0][0] not in " ?" for v in dirty.values()):
+        for item in git_paths(["ls-files", "--stage", "-z"], root):
+            meta, _, rel = item.partition("\t")
+            if rel in dirty:
+                dirty[rel].append(meta)
+    return dirty
+
+
+# Installed packages bring certificates and test keys. An ignored one is not the user's secret.
+DEPENDENCY_DIRS = {"node_modules", ".venv", "venv", "site-packages", "vendor", "target"}
+KEY_FILE = re.compile(r"(?i)\.(?:pem|key|p12|pfx)$|(?:^|/)id_(?:rsa|ed25519)[^/]*$")
+
+
+def protected_snapshot(root):
+    globs = [":(glob,icase)**/" + g for g in SECRET_BASENAMES + ["credentials", "credentials.*"]]
+    ignored = git_paths(["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--",
+                         *globs, ":(exclude,glob)**/.3brains/**"], root)
+    result = {p: fingerprint(root / p) for p in ignored if p and secret_name(Path(p).name)
+              and not (DEPENDENCY_DIRS.intersection(Path(p).parts[:-1]) and KEY_FILE.search(p))}
+    common, local = sh(["git", "rev-parse", "--path-format=absolute", "--git-common-dir", "--git-dir"],
+                       cwd=root, check=True, timeout=20).stdout.splitlines()
+    hooks = sh(["git", "config", "--path", "--get", "core.hooksPath"], cwd=root, timeout=20)
+    dirs = {Path(common) / "hooks"}
+    if hooks.returncode == 0 and hooks.stdout.rstrip("\n"):
+        custom = os.path.join(root, hooks.stdout.rstrip("\n"))
+        dirs.update((Path(os.path.abspath(custom)), Path(os.path.realpath(custom))))
+    elif hooks.returncode not in (0, 1):
+        raise RuntimeError("cannot inspect hooks path")
+    for path in (Path(common) / "config", Path(local) / "config.worktree",
+                 Path(common) / "info/exclude", Path(common) / "info/attributes"):
+        result[str(path)] = fingerprint(path)
+
+    def failed(error):
+        if not isinstance(error, (FileNotFoundError, NotADirectoryError)):  # core.hooksPath=/dev/null turns hooks off
+            raise error
+
+    for path in dirs:
+        rel = path.relative_to(root).as_posix() if path == root or root in path.parents else None
+        if rel is not None and ".git" not in Path(rel).parts:
+            # dirty_snapshot reports the other hook files in the repository, and they follow the scope
+            found = git_paths(["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--",
+                               ":(top)" if rel == "." else ":(top,literal)" + rel, ":(exclude,glob)**/.3brains/**"], root)
+            result.update((p, fingerprint(root / p)) for p in found if p and (rel != "." or "/" not in p))
             continue
-        paths = [item[3:]]
-        if "R" in item[:2] or "C" in item[:2]:
-            paths.append(next(items, ""))  # -z puts the original path in its own field
-        for rel in filter(None, paths):
-            out[rel] = (item[:2], fingerprint(root / rel))
-    return out
+        result[str(path)] = fingerprint(path)
+        for base, folders, files in os.walk(path, onerror=failed):
+            for name in files + folders:
+                child = Path(base) / name
+                result[str(child)] = fingerprint(child)
+    return result
 
 
 def changed_paths(before, after):
@@ -521,38 +664,76 @@ SNAPSHOT_ERRORS = (RuntimeError, OSError, subprocess.TimeoutExpired)
 
 
 class WriteCheck:
-    """Records the working tree and HEAD before a writing agent runs, and reports what changed since."""
+    """Compare Git, refs, working tree and sensitive paths across an agent call."""
 
-    def __init__(self, cwd, scope):
-        self.cwd, self.scope = cwd, scope
-        self.head, self.before = self._head(), dirty_snapshot(cwd)
+    def __init__(self, cwd, scope, read_only=False):
+        self.cwd, self.scope, self.read_only = str(repo_root(cwd)), scope, read_only
+        self.protected = protected_snapshot(Path(self.cwd))
+        self.head, self.refs, self.before = self._head(), self._refs(), dirty_snapshot(self.cwd)
+
+    @classmethod
+    def restore(cls, saved):
+        check = cls.__new__(cls)
+        check.cwd, check.scope, check.read_only = saved["cwd"], saved["scope"], saved["read_only"]
+        check.head, check.before, check.protected = saved["head"], saved["before"], saved["protected"]
+        check.refs = saved["refs"]
+        if (not isinstance(check.scope, list) or not all(isinstance(p, str) for p in check.scope)
+                or type(check.read_only) is not bool or not (check.scope or check.read_only)
+                or not isinstance(check.head, list) or len(check.head) != 2
+                or not all(isinstance(x, str) for x in check.head)
+                or not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})?", check.head[0])
+                or not all(isinstance(x, dict) for x in (check.before, check.protected, check.refs))):
+            raise ValueError("invalid baseline")
+        return check
 
     def _head(self):
-        # empty for a repository without commits
-        return sh(["git", "rev-parse", "--verify", "-q", "HEAD"], cwd=self.cwd, timeout=20).stdout.strip()
+        # A symbolic branch can move without a new commit.
+        commit = sh(["git", "rev-parse", "--verify", "-q", "HEAD"], cwd=self.cwd, timeout=20)
+        branch = sh(["git", "symbolic-ref", "-q", "HEAD"], cwd=self.cwd, timeout=20)
+        if commit.returncode not in (0, 1) or branch.returncode not in (0, 1):
+            raise RuntimeError("cannot read HEAD")
+        return [commit.stdout.strip(), branch.stdout.strip()]
+
+    def _refs(self):
+        out = git_paths(["for-each-ref", "--format=%(refname) %(objectname)", "refs/heads", "refs/tags", "refs/stash"], self.cwd)[0]
+        return dict(line.split(" ", 1) for line in out.split("\n") if line)
 
     def changed(self):
-        """(changed paths, HEAD move or ""). A commit made during the run cannot hide its files."""
+        """(changed paths, HEAD move or "", moved refs). A commit made during the run cannot hide its files."""
         paths, head, moved = set(changed_paths(self.before, dirty_snapshot(self.cwd))), self._head(), ""
+        self.forbidden = changed_paths(self.protected, protected_snapshot(Path(self.cwd)))
+        paths.update(self.forbidden)
         if head != self.head:
-            moved = f"{self.head or 'none'} -> {head or 'none'}"
-            paths |= set(filter(None, git_paths(["diff", "--name-only", "--no-renames", "-z",
-                                                 self.head or EMPTY_TREE, head or EMPTY_TREE], str(repo_root(self.cwd)))))
-        return sorted(paths), moved
+            moved = f"{' '.join(self.head)} -> {' '.join(head)}"
+            paths |= set(filter(None, git_paths(["diff", "--ignore-submodules=none", "--name-only", "--no-renames", "-z",
+                                                 self.head[0] or EMPTY_TREE, head[0] or EMPTY_TREE], str(repo_root(self.cwd)))))
+        return sorted(paths), moved, changed_paths(self.refs, self._refs())
 
     def report(self):
         """Return (fields, ok, changed count). ok is None when the check itself could not be done."""
         try:
-            paths, moved = self.changed()
+            paths, moved, refs = self.changed()
         except SNAPSHOT_ERRORS as e:
-            return [("SCOPE_CHECK", f"UNVERIFIED: {e}")], None, None
+            return [("SCOPE_CHECK", "UNVERIFIED: Git or file snapshot failed: " + error_line(e))], None, None
         fields = [("CHANGED_FILES", json.dumps(paths))]
-        bad = [p for p in paths if self.scope and not in_scope(p, self.scope)]
+        bad = [p for p in paths if self.read_only or p in self.forbidden or not in_scope(p, self.scope)]
         if bad:
             fields.append(("SCOPE_VIOLATION", json.dumps(bad)))
         if moved:
             fields.append(("HEAD_MOVED", moved))
-        return fields, not (bad or moved), len(paths)
+        if refs:
+            fields.append(("REFS_MOVED", json.dumps(refs)))
+        if self.read_only and (bad or moved or refs):
+            fields.append(("NOTE", "read-only run changed state; another program may have made the change"))
+        return fields, not (bad or moved or refs), len(paths)
+
+
+def matches_parts(parts, pats):
+    if not pats:
+        return not parts
+    if pats[0] == "**":
+        return any(matches_parts(parts[i:], pats[1:]) for i in range(len(parts) + 1))
+    return bool(parts and fnmatch.fnmatchcase(parts[0], pats[0]) and matches_parts(parts[1:], pats[1:]))
 
 
 def in_scope(path, patterns):
@@ -562,16 +743,16 @@ def in_scope(path, patterns):
         pat = pat.strip()
         if not pat:
             continue
-        if pat.endswith("/"):
-            if path.startswith(pat):
-                return True
-        elif fnmatch.fnmatch(path, pat) or path == pat or path.startswith(pat.rstrip("/") + "/"):
+        if path.startswith(pat.rstrip("/") + "/"):
+            return True
+        if not pat.endswith("/") and matches_parts(path.split("/"), pat.split("/")):
             return True
     return False
 
 
 # ---------------------------------------------------------------------- run
 CODEX_TIMEOUT = {"low": 600, "medium": 1200, "high": 2400}
+WRITE_MODES = ("implement", "remediate")
 AGY_TIMEOUT = {"low": 180, "medium": 420, "high": 900}
 
 
@@ -593,7 +774,7 @@ def agy_brief(brief):
 
 def is_plan_pointer(text):
     t = text.strip()
-    if len(t) >= 400 or len(t.splitlines()) > 3 or STRUCT_RE.search(t):
+    if not is_short(t):
         return False
     plan_file = r"[\w./-]*plan[\w./-]*\.(?:md|txt|rst)"
     if re.fullmatch(rf"(?i)(?:plan\s*:\s*)?`?{plan_file}`?\.?", t):
@@ -703,26 +884,141 @@ def progress(message):
     print(f"[b3] {message}", file=sys.stderr, flush=True)
 
 
-def build_cmd(agent, mode, effort, brief_text):
+def prune(folder, pattern, days, keep=()):
+    """Delete regular files older than days whose name matches pattern, except those whose stem is in keep."""
+    cutoff = time.time() - days * 86400
+    for path in folder.iterdir():
+        if path.stem in keep or not re.fullmatch(pattern, path.name):
+            continue
+        try:
+            info = path.lstat()
+            if stat.S_ISREG(info.st_mode) and info.st_mtime < cutoff:
+                path.unlink()
+        except OSError:
+            pass
+
+
+def prune_runs(runs, run_id):
+    run_file = r"[0-9]{8}T[0-9]{6}-[0-9a-f]{6}\."
+    prune(runs, run_file + "brief", 1, (run_id,))  # left behind by a killed run
+    try:
+        days = int(os.environ.get("B3_KEEP_RUNS_DAYS", "30"))
+    except ValueError:
+        days = 30
+    if days <= 0 or days > 1000000:
+        return
+    prune(runs, run_file + "out", days, (run_id,))
+    sd = runs.parent
+    with state_lock(sd):
+        try:
+            manifest = split_manifest(sd / "worktrees.json", main_root(sd))
+            if (sd / "patches").is_dir() and not (sd / "patches").is_symlink():
+                prune(sd / "patches", r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}\.patch", days, manifest)
+        except (OSError, ValueError):
+            pass  # without a readable manifest, keep every patch
+
+
+def build_cmd(agent, mode, effort, brief_text, notes):
     if agent == "codex":
-        sandbox = "read-only" if mode == "review" else "workspace-write"
+        sandbox = "workspace-write" if mode in WRITE_MODES else "read-only"
         cmd = ["codex", "exec", "--sandbox", sandbox]
         if os.environ.get("CODEX_MODEL"):
             cmd += ["-m", os.environ["CODEX_MODEL"]]
         cmd += ["-c", f'model_reasoning_effort="{effort}"', "-"]
         return cmd, brief_text
-    cmd = ["agy", "--mode", "plan", "-p", agy_brief(brief_text)]
+    cmd = ["agy", "--mode", "plan", "-p", agy_brief("Use your built-in file viewer to read this file completely and follow its instructions: " + str(brief_text))]
     extra = os.environ.get("B3_AGY_EXTRA_ARGS")
     if extra:
         cmd += shlex.split(extra)
+    try:
+        help_out = sh(["agy", "--help"], timeout=10)
+        supported = help_out.returncode == 0 and re.search(r"--settings\b", help_out.stdout + help_out.stderr)
+    except (OSError, subprocess.TimeoutExpired, UnicodeError):
+        supported = False
+    if any(x.split("=")[0] == "--settings" for x in cmd[5:]):
+        notes.append(("NOTE", "using B3_AGY_EXTRA_ARGS --settings; session deny list skipped"))
+    elif supported:
+        cmd += ["--settings", json.dumps({"permissions": {"deny": AGY_SESSION_DENY}})]
+    else:
+        notes.append(("NOTE", "agy --settings unavailable; session deny list skipped"))
     return cmd, None
 
 
+def renew_guard(sd):
+    path = sd / "guard.json"
+    with state_lock(sd):
+        try:
+            if not regular_path(path):
+                return "off"
+            cfg = load_cfg(path)
+            if cfg is None:
+                return "expired"
+            if cfg.get("unsafe") or not path.stat().st_mode & 0o444:
+                return "unsafe"
+            data = read_state_json(path, {})
+            ttl = data.get("ttl_min", 240)
+            if type(ttl) is not int or ttl <= 0:
+                return "unsafe"
+            data["expires"] = iso(max(parse_iso(data["expires"]), now() + dt.timedelta(minutes=ttl)))
+            write_json_atomic(path, data)
+            return "active"
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError):
+            return "unsafe"
+
+
+def cmd_scope(a):
+    validate_slice(a.name)
+    cwd = Path(a.workdir or os.getcwd()).resolve()
+    sd = state_dir(cwd)
+    path = sd / "scopes.json"
+    fields = []
+    if a.action == "start":
+        scope = [p.strip() for p in a.files.split(",") if p.strip()]
+        if bool(scope) == a.read_only:
+            raise ValueError("choose --files or --read-only")
+        fields.append(("GUARD", renew_guard(sd)))
+        check = WriteCheck(cwd, scope, a.read_only)
+        with state_lock(sd):
+            data = read_state_json(path, {})
+            if not isinstance(data, dict):
+                raise ValueError("invalid scopes.json")
+            data[a.name] = vars(check)
+            write_json_atomic(path, data)
+        emit([("STATUS", "OK")] + fields)
+        return EXIT_OK
+    with state_lock(sd):
+        data = read_state_json(path, {})
+        saved = data.get(a.name) if isinstance(data, dict) else None
+    if not isinstance(saved, dict) or saved.get("cwd") != str(repo_root(cwd)):
+        raise ValueError("missing scope baseline for this repository")
+    check = WriteCheck.restore(saved)
+    fields, ok, _ = check.report()
+    emit([("STATUS", "ERROR" if ok is None else "OK" if ok else "SCOPE_VIOLATION")] + fields)
+    return EXIT_ERROR if ok is None else EXIT_OK if ok else EXIT_SCOPE
+
+
 def cmd_run(a):
+    def interrupted(signum, frame):
+        raise SystemExit(128 + signum)
+
+    run_id = time.strftime("%Y%m%dT%H%M%S") + "-" + uuid.uuid4().hex[:6]
+    with contextlib.ExitStack() as cleanup:
+        # agent_run restores these between attempts, including during the retry delay.
+        for sig in (signal.SIGTERM, signal.SIGHUP):
+            if signal.getsignal(sig) != signal.SIG_IGN:
+                previous = signal.signal(sig, interrupted)
+                cleanup.callback(signal.signal, sig, previous)
+        return run_checked(a, run_id, cleanup)
+
+
+def run_checked(a, run_id, cleanup):
     agent, mode, effort = a.agent, a.mode, a.effort
     workdir = str(Path(a.workdir or os.getcwd()).resolve())
+    sd = state_dir(workdir)
+    runs = ensure_dir(sd / "runs")
+    regular_path(runs / "runs.jsonl")
+    prune_runs(runs, run_id)
     brief_text = read_input(Path(a.brief)).decode()
-    run_id = time.strftime("%Y%m%dT%H%M%S") + "-" + uuid.uuid4().hex[:6]
     progress("checking brief, limits and runtime state")
     hits = detect_leaks(brief_text)
     if hits:
@@ -731,42 +1027,51 @@ def cmd_run(a):
     st = limits_state(agent, workdir)
     if st["state"] == "limited":
         emit([("STATUS", "LIMIT_REACHED"), ("AGENT", agent), ("SCOPE", st["scope"]), ("RESET_AT", st["until"]),
-              ("RESET_ESTIMATED", str(st.get("estimated", False)).lower()), ("RAW", st.get("raw", "")), ("NOTE", "cached; agent not invoked")])
+              ("RESET_ESTIMATED", str(st.get("estimated", False)).lower()), ("RAW", redact(st.get("raw", ""))), ("NOTE", "cached; agent not invoked")])
         return EXIT_LIMIT
     scale = float(os.environ.get("B3_TIMEOUT_SCALE", "1"))
     base = (CODEX_TIMEOUT if agent == "codex" else AGY_TIMEOUT)[effort]
     timeout = a.timeout or int(base * scale)
-    writes = agent == "codex" and mode in ("implement", "remediate")
-    check = None
+    writes = agent == "codex" and mode in WRITE_MODES
+    notes, check = [], None
     if writes:
+        notes.append(("GUARD", renew_guard(sd)))
+    repo = None if writes else sh(["git", "rev-parse", "--is-inside-work-tree"], cwd=workdir, timeout=20,
+                                      env={**os.environ, "LC_ALL": "C"})  # the message below is translated otherwise
+    if repo and repo.returncode and "not a git repository" in repo.stderr.lower():
+        notes.append(("SCOPE_CHECK", "UNVERIFIED: outside a Git repository"))
+    else:
         try:
-            check = WriteCheck(workdir, [s for s in a.files.split(",") if s.strip()])
+            check = WriteCheck(workdir, [s for s in a.files.split(",") if s.strip()], not writes)
         except SNAPSHOT_ERRORS as e:
-            emit([("STATUS", "ERROR"), ("AGENT", agent), ("RAW", f"cannot record the working tree state: {e}"),
-                  ("NOTE", "agent not invoked: its changes could not have been checked")])
+            emit([("STATUS", "ERROR"), ("AGENT", agent), ("RAW", "cannot record working tree state: " + error_line(e)),
+                  ("NOTE", "agent not invoked: its changes could not have been checked")] + notes)
             runlog_add({"agent": agent, "mode": mode, "effort": effort, "status": "ERROR", "id": run_id}, workdir)
             return EXIT_ERROR
-    sd = state_dir(workdir)
-    runs = ensure_dir(sd / "runs")
-    regular_path(runs / "runs.jsonl")
     progress("working tree state recorded" if check else "run state recorded")
-    cmd, stdin = build_cmd(agent, mode, effort, brief_text)
+    brief = runs / f"{run_id}.brief"
+    cmd, stdin = build_cmd(agent, mode, effort, brief if agent == "agy" else brief_text, notes)
+    if agent == "agy":
+        cleanup.callback(brief.unlink, missing_ok=True)
+        with os.fdopen(open_file(brief, os.O_WRONLY | os.O_CREAT | os.O_EXCL), "wb") as f:
+            f.write(brief_text.encode())
     sandbox = cmd[3] if agent == "codex" else "none (agy permissions)"
     progress(f"starting {agent}: mode={mode if agent == 'codex' else 'plan'}, sandbox={sandbox}, timeout={timeout}s")
     retry_delay = float(os.environ.get("B3_RETRY_DELAY", "30"))
     started = time.time()
     verdict, last, retry_note, detached = None, None, [], False
+    reply_required = not writes
     for attempt in range(2):
-        timed_out = False
         try:
             code, out, err, timed_out, held = agent_run(cmd, workdir, timeout, stdin)
-        except FileNotFoundError:
-            emit([("STATUS", "ERROR"), ("AGENT", agent), ("EXIT", "127"), ("RAW", f"{cmd[0]} not found on PATH")])
+        except OSError as e:
+            emit([("STATUS", "ERROR"), ("AGENT", agent), ("EXIT", "127" if isinstance(e, FileNotFoundError) else "126"),
+                  ("RAW", redact(str(e)))] + notes + (check.report()[0] if check else []))
             runlog_add({"agent": agent, "mode": mode, "effort": effort, "status": "ERROR", "id": run_id}, workdir)
             return EXIT_ERROR
         last = (code, out, err, timed_out)
         detached = detached or held
-        verdict = classify_run(err, out, code, timed_out)
+        verdict = classify_run(err, out, code, timed_out, reply_required)
         if verdict["kind"] != "TRANSIENT" or attempt == 1:
             break
         if check:
@@ -781,10 +1086,16 @@ def cmd_run(a):
             if touched:
                 retry_note = [("NOTE", "not retried: the agent may have left partial edits; review them before re-running")]
                 break
+        else:
+            retry_note = [("NOTE", "not retried: changes could not be verified")]
+            break
         time.sleep(retry_delay)
     code, out, err, timed_out = last
     dur = round(time.time() - started, 1)
-    sd = state_dir(workdir)
+    denied = permission_line(err)
+    incomplete = agent == "agy" and (is_preamble_only(out) or is_plan_pointer(out))
+    out, err = redact(out), redact(err)
+    perm_line = (permission_line(err) or "permission denied")[:300]
     outfile = ensure_dir(sd / "runs") / f"{run_id}.out"
     with os.fdopen(open_file(outfile, os.O_WRONLY | os.O_CREAT | os.O_EXCL), "w", encoding="utf-8") as f:
         f.write(out + ("\n[stderr]\n" + err if err else ""))
@@ -801,21 +1112,31 @@ def cmd_run(a):
         entry["files_changed"] = wcount
     if wok is False:
         entry["scope_violation"] = True
-    perm_line = next((l.strip()[:300] for l in (err + "\n" + out).splitlines() if PERM_RE.search(l)), "")
-    if perm_line and not out.strip():
+    wfields += notes
+    if wok is None or (not writes and wok is False):
+        status = "ERROR" if wok is None else "SCOPE_VIOLATION"
+        emit([("STATUS", status), ("AGENT", agent), ("EXIT", code), ("OUTPUT_FILE", str(outfile))] + retry_note + wfields)
+        runlog_add({**entry, "status": status}, workdir)
+        return EXIT_ERROR if wok is None else EXIT_SCOPE
+    if denied and not out.strip():
         fix = (f'python3 "{Path(__file__).resolve()}" agy-permissions apply' if agent == "agy"
                else "grant the agent the permission it needs, then re-run once")
         emit([("STATUS", "PERMISSION_DENIED"), ("AGENT", agent), ("EXIT", code), ("RAW", perm_line), ("FIX", fix),
               ("NOTE", "do not retry with the same settings; failover does not apply (not a usage limit)")] + wfields)
         runlog_add({**entry, "status": "PERMISSION_DENIED"}, workdir)
         return EXIT_PERMISSION
-    if code == 0 and not timed_out and not out.strip() and (agent == "agy" or mode == "review"):
+    if code == 0 and not timed_out and not out.strip() and reply_required and kind != "LIMIT":
         emit([("STATUS", "EMPTY_OUTPUT"), ("AGENT", agent), ("EXIT", code),
               ("RAW", (err.strip().splitlines() or [""])[-1][:300]),
               ("NOTE", "agent exited 0 but produced no output; treated as a failure, not a result")] + wfields)
         runlog_add({**entry, "status": "EMPTY_OUTPUT"}, workdir)
         return EXIT_ERROR
-    if code == 0 and not timed_out and agent == "agy" and (is_preamble_only(out) or is_plan_pointer(out)):
+    if code == 0 and not timed_out and agent == "agy" and is_short(out) and re.search(
+            r"(?i)\b(?:can['’]t|cannot|could not|couldn['’]t|unable to|failed to) (?:access|open|read|view)\b.{0,120}(?:brief|instructions|file)", out):
+        emit([("STATUS", "ERROR"), ("AGENT", agent), ("NOTE", "agy could not read the brief")] + wfields)
+        runlog_add({**entry, "status": "ERROR"}, workdir)
+        return EXIT_ERROR
+    if code == 0 and not timed_out and incomplete:
         status = "PREAMBLE_ONLY" if is_preamble_only(out) else "NO_PLAN_BODY"
         emit([("STATUS", status), ("AGENT", agent), ("EXIT", code), ("RAW", out.strip()[:300]),
               ("NOTE", "agent printed only an announcement or plan file reference without a plan body. "
@@ -837,11 +1158,6 @@ def cmd_run(a):
         runlog_add({**entry, "status": kind}, workdir)
         return EXIT_TRANSIENT if kind == "TRANSIENT" else EXIT_ERROR
     limits_clear(agent, workdir)
-    if wok is None:
-        emit([("STATUS", "ERROR"), ("AGENT", agent), ("EXIT", code), ("OUTPUT_FILE", str(outfile)),
-              ("NOTE", "agent finished but its changes could not be checked; inspect the working tree, do not re-run blindly")] + wfields)
-        runlog_add({**entry, "status": "SCOPE_UNVERIFIED"}, workdir)
-        return EXIT_ERROR
     fields = [("STATUS", "OK" if wok else "SCOPE_VIOLATION"), ("AGENT", agent), ("MODE", mode), ("EFFORT", effort), ("DURATION_S", dur), ("OUTPUT_FILE", str(outfile))]
     fields += wfields
     exit_code = EXIT_OK if wok else EXIT_SCOPE
@@ -977,7 +1293,7 @@ def split_collect(a, root, manifest, mf, registered):
             raise ValueError(f"cannot collect nested git repository: {filename}")
         names.append(filename)
     digest = worktree_digest(path, head)
-    if (patch != collected_patch(path, head) or any(status[1] != " " for status, _ in dirty_snapshot(path).values())):
+    if (patch != collected_patch(path, head) or any(status[1] != " " for status, *_ in dirty_snapshot(path).values())):
         raise ValueError(f"worktree changed during collect: {name}; collect again")
     write_atomic(pf, patch)
     manifest[name]["collected"] = digest
@@ -1057,7 +1373,7 @@ def split_clean(a, root, manifest, mf, registered):
         entry = manifest[name]
         if not a.force:
             ignored = [item[3:] for item in git_paths(
-                ["status", "--porcelain", "-z", "--ignored", "--untracked-files=all"], path)
+                ["status", "--ignore-submodules=none", "--porcelain", "-z", "--ignored", "--untracked-files=all"], path)
                 if item.startswith("!! ")]
             changed = worktree_head(path) != entry["head"] or dirty_snapshot(path)
             if ignored:
@@ -1092,8 +1408,8 @@ def cmd_split(a):
         validate_slice(name)
     if a.action == "create":
         common = sh(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"], check=True).stdout.strip()
-        main = git_paths(["worktree", "list", "--porcelain", "-z"], os.getcwd())[0]
-        if Path(common) != root / ".git" or main != f"worktree {root}":
+        main_tree = git_paths(["worktree", "list", "--porcelain", "-z"], os.getcwd())[0]
+        if Path(common) != root / ".git" or main_tree != f"worktree {root}":
             raise ValueError("split create requires a main worktree with its own .git directory (no separate git dir or submodule)")
     sd = state_dir(root)
     with state_lock(sd):
@@ -1113,11 +1429,11 @@ def cmd_split(a):
 
 # --------------------------------------------------------------------- gates
 def run_command(cmd, cwd, timeout=900):
-    """(exit code or None on timeout, combined output)."""
+    """(exit code or None on timeout, combined output with secrets redacted)."""
     try:
         p = subprocess.run(cmd, cwd=cwd, shell=isinstance(cmd, str), capture_output=True, text=True,
                            encoding="utf-8", errors="replace", timeout=timeout)
-        return p.returncode, p.stdout + "\n" + p.stderr
+        return p.returncode, redact(p.stdout + "\n" + p.stderr)
     except subprocess.TimeoutExpired:
         return None, f"timed out after {timeout}s"
 
@@ -1126,7 +1442,7 @@ def run_gate(name, cmd, cwd, timeout=900):
     try:
         code, output = run_command(cmd, cwd, timeout)
     except OSError as e:
-        return {"name": name, "status": "skipped", "detail": str(e)}
+        return {"name": name, "status": "skipped", "detail": error_line(e)}
     return {"name": name, "status": "pass" if code == 0 else "fail", "detail": last_lines(output)}
 
 
@@ -1141,17 +1457,62 @@ TESTS_RAN_RE = re.compile(r"^Ran [1-9]\d* tests? in |\b[1-9]\d* (?:passed|failed
                           r"|^(?:ok|FAIL)[ \t]+\S+[ \t]+(?:\(cached\)|[\d.]+s)(?!.*\[no tests to run\])|^\S+ tests [1-9]\d*$", re.M)
 
 
-def added_lines(cwd):
-    text = sh(["git", "diff", "HEAD", "-U0"], cwd=cwd, timeout=60).stdout
-    added = [ln[1:] for ln in text.splitlines() if ln.startswith("+") and not ln.startswith("+++")]
-    for rel in porcelain(cwd):
-        fp = Path(cwd) / rel
-        if fp.is_file() and fp.stat().st_size < 1_000_000:
-            try:
-                added += fp.read_text().splitlines()
-            except (OSError, UnicodeDecodeError):
-                pass
-    return "\n".join(added)
+def secret_hits(cwd):
+    top = git_bytes(["rev-parse", "--show-toplevel"], cwd).stdout
+    if not top.endswith(b"\n") or not os.path.isabs(top[:-1]):
+        raise RuntimeError("git did not return a repository root")
+    root = Path(os.fsdecode(top[:-1]))
+    hits = set()
+    def scan(rel, data):
+        if b"\0" in data[:8192]:
+            return
+        text = data.decode("utf-8", errors="replace")
+        safe = "".join(c if c.isprintable() else repr(c)[1:-1] for c in rel)
+        for name, rx in LEAK_RULES:
+            line, offset = 1, 0
+            for match in rx.finditer(text):
+                line += text.count("\n", offset, match.start())
+                offset = match.start()
+                hits.add((safe, line, name))
+
+    staged = set()
+    items = iter(git_paths(["diff", "--cached", "--raw", "--no-abbrev", "--no-renames", "-z"], root))
+    for meta in items:
+        if not meta:
+            continue
+        rel = next(items)
+        _, mode, _, oid, status = meta.split()
+        if mode in ("100644", "100755") and status != "U":
+            staged.add((rel, oid))
+    blobs = dict(staged)
+    for status, rel, _ in status_paths(cwd):
+        path = root / rel
+        try:
+            if any((root / parent).is_symlink() for parent in reversed(Path(rel).parents)):
+                continue
+            if not stat.S_ISREG(path.lstat().st_mode):
+                continue
+            with os.fdopen(open_file(path, os.O_RDONLY), "rb") as f:
+                head = f.read(8192)
+                if b"\0" in head:
+                    continue
+                data = head + f.read()
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        scan(rel, data)
+        if rel in blobs:
+            oid = blobs[rel]
+            staged.discard((rel, oid))
+            if status[1] != " ":
+                blob = git_bytes(["cat-file", "blob", oid], root).stdout
+                if data != blob:
+                    scan(rel + " (staged)", blob)
+    for rel, oid in staged:
+        scan(rel + " (staged)", git_bytes(["cat-file", "blob", oid], root).stdout)
+    detail = [f"{path}:{line}: {name}" for path, line, name in sorted(hits)[:50]]
+    if len(hits) > 50:
+        detail.append(f"and {len(hits) - 50} more")
+    return "\n".join(detail)
 
 
 GATES_CONFIG = ".3brains.json"
@@ -1161,9 +1522,9 @@ def configured_test_cmd(cwd):
     """(command, directory) from the project's .3brains.json, looked up in cwd then in the repo root."""
     for d in dict.fromkeys((Path(cwd), repo_root(cwd))):
         path = d / GATES_CONFIG
-        if not path.exists():
+        if not path.exists() and not path.is_symlink():
             continue
-        cfg = json.loads(path.read_text(encoding="utf-8"))
+        cfg = json.loads(read_input(path).decode())
         cmd = cfg.get("test_cmd") if isinstance(cfg, dict) else None
         if not isinstance(cmd, str) or not cmd.strip():
             raise ValueError(f'{path}: expected {{"test_cmd": "<command>"}}')
@@ -1171,7 +1532,7 @@ def configured_test_cmd(cwd):
     return None
 
 
-def python_test_cmd(p):
+def python_test_cmd(p, other=False):
     """(command or None, reason the tests cannot all run); (None, "") when there are no Python tests."""
     def tests_in(files):
         return [f for f in files if f.is_file() and re.fullmatch(r"test.*\.py|.*_test\.py", f.name)]
@@ -1180,7 +1541,7 @@ def python_test_cmd(p):
     in_dir = tests_in(tests.rglob("*.py")) if tests.is_dir() else []
     at_root = tests_in(p.glob("*.py"))
     files = in_dir + at_root
-    if not files and not (p / "pytest.ini").exists() and not (p / "pyproject.toml").exists():
+    if not files and not (p / "pytest.ini").exists() and (other or not (p / "pyproject.toml").exists()):
         return None, ""
     py = shlex.quote(sys.executable)
     if shutil.which("pytest") or _has_module("pytest"):
@@ -1205,29 +1566,64 @@ def python_test_cmd(p):
 
 def tests_gate(a, cwd):
     p = Path(cwd)
-    cmd, where, reason = a.test_cmd, cwd, ""
+    cmd, where = a.test_cmd, cwd
     if not cmd:
         cmd, where = configured_test_cmd(cwd) or (None, cwd)
-    if not cmd:
-        pj = read_json(p / "package.json", {})
-        if (pj.get("scripts") or {}).get("test"):
-            cmd = "npm test --silent"
+    if cmd:
+        return test_result(cmd, where)
+    pj = read_json(p / "package.json", {})
+    npm = (pj.get("scripts") or {}).get("test")
+    go = (p / "go.mod").exists()
+    cargo = (p / "Cargo.toml").exists()
+    suites = []
+    make = (p / "Makefile").is_file() and re.search(r"^test:", (p / "Makefile").read_text(errors="replace"), re.M)
+    cmd, reason = python_test_cmd(p, bool(npm or go or cargo or make))
+    if npm:
+        suites.append(("npm", "npm test --silent", ""))
+    if cmd or reason:
+        suites.append(("Python", cmd, reason))
+    if go:
+        suites.append(("Go", "go test ./...", ""))
+    if cargo:
+        suites.append(("Cargo", "cargo test", ""))
+    note = ""
+    if make:
+        if suites:
+            note = "Makefile test target was not run; set test_cmd to 'make test' to select it"
         else:
-            cmd, reason = python_test_cmd(p)
-    if not cmd:
-        if (p / "go.mod").exists():
-            cmd = "go test ./..."
-        elif (p / "Cargo.toml").exists():
-            cmd = "cargo test"
-        elif (p / "Makefile").exists() and re.search(r"^test:", (p / "Makefile").read_text(), re.M):
-            cmd = "make test"
-    if not cmd:
-        return {"name": "tests", "status": "skipped", "detail": (reason or "no test command detected")
+            suites.append(("make", "make test", ""))
+    if not suites:
+        return {"name": "tests", "status": "skipped", "detail": "no test command detected"
                 + f"; pass --test-cmd or set test_cmd in {GATES_CONFIG}"}
-    code, output = run_command(cmd, where)
-    result = {"name": "tests", "status": "pass" if code == 0 else "fail", "detail": last_lines(output), "command": cmd}
+    results = [test_result(cmd, cwd, reason, len(suites) > 1) for _, cmd, reason in suites]
+    if len(results) == 1:
+        result = results[0]
+    else:
+        status = next(s for s in ("fail", "skipped", "pass") if any(r["status"] == s for r in results))
+        result = {"name": "tests", "status": status,
+                  "command": " ; ".join(cmd for _, cmd, _ in suites if cmd),
+                  "detail": "\n".join(f"{name} ({cmd or 'unavailable'}): {r['status']}\n{r['detail']}"
+                                      for (name, cmd, _), r in zip(suites, results))}
+        notes = [f"{suite[0]}: {r['note']}" for suite, r in zip(suites, results) if "note" in r]
+        if notes:
+            result["note"] = "\n".join(notes)
+    if note:
+        result["note"] = (result.get("note", "") + "\n" + note).strip()
+    return result
+
+
+def test_result(cmd, where, reason="", multiple=False):
+    if not cmd:
+        return {"name": "tests", "status": "skipped", "detail": reason + f"; pass --test-cmd or set test_cmd in {GATES_CONFIG}"}
+    try:
+        code, output = run_command(cmd, where)
+    except OSError as e:
+        return {"name": "tests", "status": "skipped", "detail": error_line(e), "command": redact(cmd)}
+    result = {"name": "tests", "status": "pass" if code == 0 else "fail", "detail": last_lines(output), "command": redact(cmd)}
     ran = TESTS_RAN_RE.search(output)
-    if code in (0, 5) and not ran and NO_TESTS_RE.search(output):  # 5: pytest, and unittest from Python 3.12
+    if multiple and code in (126, 127) and not ran:
+        result.update(status="skipped", detail="could not run the test command\n" + result["detail"])
+    elif code in (0, 5) and not ran and NO_TESTS_RE.search(output):  # 5: pytest, and unittest from Python 3.12
         result.update(status="skipped", detail="the test command found no tests\n" + result["detail"])
     elif code == 0 and reason:
         result.update(status="skipped", detail=reason + "\n" + result["detail"])
@@ -1266,8 +1662,11 @@ def cmd_gates(a):
         if not ran:
             results.append({"name": "lint", "status": "skipped", "detail": "no linter available"})
     if want("secrets"):
-        hits = detect_leaks(added_lines(cwd))
-        results.append({"name": "secrets:builtin", "status": "fail" if hits else "pass", "detail": ",".join(hits)})
+        try:
+            detail = secret_hits(cwd)
+        except SNAPSHOT_ERRORS as e:
+            detail = "secret scan failed: " + error_line(e)
+        results.append({"name": "secrets:builtin", "status": "fail" if detail else "pass", "detail": detail})
         if shutil.which("gitleaks"):
             results.append(run_gate("secrets:gitleaks", ["gitleaks", "detect", "--no-banner", "--redact", "--no-git"], cwd))
     if want("sast"):
@@ -1314,7 +1713,7 @@ def cmd_guard(a):
     with state_lock(sd):
         if a.action == "on":
             roots = [str(Path(r).resolve()) for r in (a.write_root or [])] or [str(main_root())]
-            cfg = {"expires": iso(now() + dt.timedelta(minutes=a.ttl_min)), "allow_commit": bool(a.allow_commit), "write_roots": roots}
+            cfg = {"ttl_min": a.ttl_min, "expires": iso(now() + dt.timedelta(minutes=a.ttl_min)), "allow_commit": bool(a.allow_commit), "write_roots": roots}
             write_json_atomic(path, cfg)
             print(json.dumps(cfg))
         elif a.action == "off":
@@ -1338,6 +1737,11 @@ AGY_ALLOW = [
 ]
 AGY_READERS = ["command(cat)", "command(head)", "command(tail)"]
 AGY_DENY = ["command(git push)", "command(git commit)", "command(rm -rf)", "command(sudo)"]
+
+
+AGY_SESSION_DENY = AGY_DENY + ["command(" + cmd + ")" for cmd in (
+    "git reset", "git checkout", "git clean", "git add", "git config", "rm", "mv", "cp", "touch",
+    "chmod", "sed -i", "sh", "bash", "curl", "wget", "tee")]
 
 
 def agy_settings_path():
@@ -1432,8 +1836,10 @@ def agy_probe(cwd):
         except OSError as e:
             detail = str(e)
             continue
-        denied = next((l.strip()[:200] for l in (err + "\n" + out).splitlines() if PERM_RE.search(l)), "")
+        denied = permission_line(err) or permission_line(out)
+        out, err = redact(out), redact(err)
         if denied:
+            denied = (permission_line(err) or permission_line(out) or "permission denied")[:200]
             return "FAIL", "commands are auto-denied in headless mode: " + denied
         if code == 0 and not timed_out and expected in ("true", "false") and expected in [line.strip().strip("`") for line in out.splitlines()]:
             return "PASS", expected
@@ -1579,6 +1985,9 @@ def main(argv=None):
     r.add_argument("--effort", choices=["low", "medium", "high"], default="medium")
     r.add_argument("--mode", choices=["implement", "remediate", "review", "plan"], default="implement")
     r.add_argument("--workdir"); r.add_argument("--files", default=""); r.add_argument("--timeout", type=int)
+    sc = sub.add_parser("scope"); sc.add_argument("action", choices=["start", "check"])
+    sc.add_argument("--name", default="default"); sc.add_argument("--workdir")
+    sc.add_argument("--files", default=""); sc.add_argument("--read-only", action="store_true")
     s = sub.add_parser("split"); s.add_argument("action", choices=["create", "collect", "apply", "clean"])
     s.add_argument("--force", action="store_true"); s.add_argument("--slices", nargs="*", default=[]); s.add_argument("--slice"); s.add_argument("--files", nargs="*"); s.add_argument("--patches", nargs="*", default=[])
     g = sub.add_parser("gates"); g.add_argument("--workdir"); g.add_argument("--only"); g.add_argument("--test-cmd")
@@ -1591,7 +2000,14 @@ def main(argv=None):
     sa = sub.add_parser("setup-agy"); sa.add_argument("--with-readers", action="store_true"); sa.add_argument("--if-needed", action="store_true")
     dp = sub.add_parser("doctor"); dp.add_argument("--probe", action="store_true", help="run one cheap headless agy call to verify it can run commands")
     sub.add_parser("version")
-    a = ap.parse_args(argv)
+    args = sys.argv[1:] if argv is None else argv
+    try:
+        a = ap.parse_args(args)
+    except SystemExit as e:
+        if e.code and args[:1] in (["run"], ["scope"]):
+            emit([("STATUS", "ERROR"), ("NOTE", "invalid arguments")])
+            return EXIT_ERROR
+        raise
 
     if a.cmd == "version":
         print(VERSION); return 0
@@ -1612,8 +2028,16 @@ def main(argv=None):
             print(json.dumps(limits_record(a.agent, a.seconds, a.scope, a.raw))); return 0
         if a.action == "clear":
             print(json.dumps({"cleared": limits_clear(a.agent)})); return 0
-    if a.cmd == "run":
-        return cmd_run(a)
+    if a.cmd in ("run", "scope"):
+        try:
+            return cmd_run(a) if a.cmd == "run" else cmd_scope(a)
+        except Exception as e:  # Always return a machine-readable status at this CLI boundary.
+            emit([("STATUS", "ERROR"), ("RAW", error_line(e))])
+            return EXIT_ERROR
+        except (SystemExit, KeyboardInterrupt) as e:
+            emit([("STATUS", "ERROR"), ("NOTE", "interrupted")]
+                 + ([("SCOPE_CHECK", "UNVERIFIED: interrupted; edits may exist, inspect the working tree")] if a.cmd == "run" else []))
+            raise
     if a.cmd == "split":
         return cmd_split(a)
     if a.cmd == "gates":
@@ -1621,7 +2045,10 @@ def main(argv=None):
     if a.cmd == "runlog":
         if a.action == "summary":
             print(json.dumps(runlog_summary(), indent=2)); return 0
-        runlog_add(dict(kv.split("=", 1) for kv in a.kv if "=" in kv)); return 0
+        entry = {}
+        for key, value in (map(redact, kv.split("=", 1)) for kv in a.kv if "=" in kv):
+            entry[key] = "[REDACTED]" if detect_leaks(f"{key}={value}") else value
+        runlog_add(entry); return 0
     if a.cmd == "guard":
         return cmd_guard(a)
     if a.cmd == "agy-permissions":
@@ -1639,5 +2066,5 @@ if __name__ == "__main__":
     except KeyboardInterrupt:
         sys.exit(130)
     except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as e:
-        print(f"b3: {e}", file=sys.stderr)
+        print(f"b3: {redact(str(e))}", file=sys.stderr)
         sys.exit(EXIT_ERROR)

@@ -1,60 +1,49 @@
 # Guelzim Toolbox AI
 
-Claude Code plugin marketplace by Tarik GUELZIM.
+A Claude Code plugin marketplace by Tarik GUELZIM.
 
 [![check](https://github.com/guelzimtr/guelzim-toolbox-ai/actions/workflows/check.yml/badge.svg)](https://github.com/guelzimtr/guelzim-toolbox-ai/actions/workflows/check.yml)
+[![Latest release](https://img.shields.io/github/v/release/guelzimtr/guelzim-toolbox-ai)](https://github.com/guelzimtr/guelzim-toolbox-ai/releases/latest)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
 ## Plugins
 
-| Plugin | Description |
+| Plugin | What it does |
 |---|---|
-| [3brains](plugins/3brains) | Multi-agent dev orchestration: Antigravity (`agy`) plans, Codex and Claude implement (optionally in parallel git worktrees), an independent reviewer checks, quality gates run, a guard hook blocks commit/push/deploy, and work fails over to another agent when one hits its usage limit. |
+| [3brains](plugins/3brains) | Runs a development task with three AI agents: Antigravity (`agy`) plans, Codex or Claude writes the code, and an independent reviewer checks it. Tests and security checks run before you see the result, and nothing is committed or pushed. |
 
-## Quickstart (3brains)
+## Quick start
 
-Prerequisites: Claude Code, Python 3.8+, git, and the `codex` and `agy` CLIs installed and authenticated. Without them the plugin degrades: Claude can still implement and review, but there is no Codex or agy delegation.
+You need Claude Code, Python 3.8+ and git. For the full workflow, also install and sign in to the `codex` and `agy` CLIs. If one of them is missing, Claude can take over its role.
 
-1. Install:
+1. Install the plugin in Claude Code, then restart:
 
    ```
    /plugin marketplace add guelzimtr/guelzim-toolbox-ai
    /plugin install 3brains@guelzim-toolbox-ai
    ```
 
-2. Restart Claude Code, then run the preflight:
+2. Give `agy` read-only access. This adds a short list of read-only commands to your agy settings and backs up the existing file:
 
    ```
-   /3brains-doctor
+   /3brains:3brains-setup
    ```
 
-   It checks the CLIs, git worktrees, the agy permissions, failure-classification patterns and plugin integrity. It makes one small real agy call (a little agy quota). Fix anything it flags before the first run.
-
-3. Give `agy` read-only command access once (headless agy cannot prompt, so unlisted commands are auto-denied):
+3. Check that everything is ready:
 
    ```
-   /3brains-setup
+   /3brains:3brains-doctor
    ```
 
-   This adds a short allow-list of read-only commands (specific `git` subcommands, `ls`, `grep` and similar) to `~/.gemini/antigravity-cli/settings.json`, writes a timestamped backup next to it, and verifies with one headless probe. `/3brains` also runs it automatically (no-op when already set) the first time agy is used. Rules and caveats are in the plugin README under the safety model. `--with-readers` (`cat`, `head`, `tail`) is opt-in because it lets agy read any file, secrets included.
-
-4. Run a task on a clean working tree:
+4. In a git repository, start with a small task:
 
    ```
-   /3brains <task>                       # full rigor (default)
-   /3brains --lite <task>                # size-scaled, lighter flow
-   /3brains --split <task>               # Codex and Claude implement in parallel worktrees
-   /3brains --fast|--careful <task>      # shift effort down or up
-   /3brains --codex|--claude <task>      # force the implementer
+   /3brains:3brains-lite add input validation to the signup form
    ```
 
-What to expect: a plan, an implementation, quality gates (tests, lint, secret scan), an independent review with a verdict (`APPROVED`, `APPROVED_WITH_COMMENTS` or `CHANGES_REQUIRED`), and a summary. If an agent hits a daily or weekly limit, the other takes over and the limit is recorded in `.3brains/limits.json` (git-excluded) until it resets.
+Setup and the doctor check each make one or two small agy calls, which use a little of your agy quota.
 
-What it will not do: commit, push, tag or deploy. Those stay with you. The guard hook enforces this while a run is active and is inactive otherwise.
-
-Known limit: usage-limit detection relies on the CLIs' real error messages, which have been tested only against fakes. If a real limit is not detected, open an issue with the (redacted) message. See [SECURITY.md](SECURITY.md) before including logs.
-
-Full reference: [plugins/3brains/README.md](plugins/3brains/README.md).
+Next: the [3brains guide](plugins/3brains/README.md) covers modes, options, privacy and troubleshooting.
 
 ## Update
 
@@ -63,15 +52,30 @@ claude plugin marketplace update guelzim-toolbox-ai
 claude plugin update 3brains@guelzim-toolbox-ai
 ```
 
-Then restart Claude Code. If an update reports "already at latest" when it is not, delete `~/.claude/plugins/cache/guelzim-toolbox-ai` and reinstall. Pin to a tagged release if you need stability.
+Restart Claude Code afterwards. Read the [changelog](plugins/3brains/CHANGELOG.md) first: behaviour changes are listed at the top of a release.
+
+To stay on one version, add the marketplace from a release tag instead:
+
+```
+claude plugin marketplace add https://github.com/guelzimtr/guelzim-toolbox-ai.git#v0.3.0
+```
+
+## Uninstall
+
+```
+claude plugin uninstall 3brains@guelzim-toolbox-ai
+claude plugin marketplace remove guelzim-toolbox-ai
+```
+
+This leaves two things behind: the `.3brains/` folder in each repository where you used the plugin, and the rules added to your agy settings. See [what it leaves on your machine](plugins/3brains/README.md#what-it-leaves-on-your-machine).
 
 ## Security
 
-Plugins here include agents, skills and hooks that run with your tools and can execute commands on your machine. Read a plugin before installing it. To report a vulnerability, see [SECURITY.md](SECURITY.md).
+Plugins contain agents, skills and hooks that run commands on your machine with your permissions. Read a plugin before you install it. To report a vulnerability, follow [SECURITY.md](SECURITY.md) and do not open a public issue.
 
 ## Contributing
 
-See [CONTRIBUTING.md](CONTRIBUTING.md).
+Bug reports and pull requests are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## License
 

@@ -10,6 +10,16 @@ Thanks for helping. This is a best-effort, single-maintainer project: issues and
 
 ## Development setup
 
+The code is in `plugins/3brains`:
+
+| Path | Content |
+|---|---|
+| `scripts/b3.py` | Runs the agents, limits, worktrees and gates |
+| `scripts/guard.py` | The hook that checks tool calls |
+| `skills/`, `agents/` | Instructions for Claude and its agents |
+| `docs/` | User documentation |
+| `tests/` | Tests and fake CLIs |
+
 Requirements: Python 3.8+ and git. The plugin scripts use only the standard library. Do not add dependencies without discussion.
 
 ```
@@ -20,7 +30,7 @@ python3 scripts/check_release.py
 
 Both must pass; CI runs the same two commands on every push and PR.
 
-Tests use fake `codex` and `agy` binaries in `tests/fakebin` (modes such as `ok`, `limit_daily`, `limit_weekly`, `transient_then_ok`, `server_down`, `error`, `scope_violation`, `perm_denied`, `empty`). They do not call real services.
+Tests use fake `codex` and `agy` binaries in `tests/fakebin` (modes such as `ok`, `limit_daily`, `limit_weekly`, `transient_then_ok`, `server_down`, `error`, `scope_violation`, `perm_denied`, `empty`). The two files must stay identical. They do not call real services, so say in your PR if you also tested with the real CLIs.
 
 ## Rules for changes
 
@@ -29,7 +39,7 @@ Tests use fake `codex` and `agy` binaries in `tests/fakebin` (modes such as `ok`
 - **No silent success:** a failed or empty agent run must never be reported as `OK`.
 - **No egress by default:** network-dependent checks must be opt-in.
 - **Single source of truth:** orchestration rules live in `skills/3brains/references/protocol.md`; skills and agents reference it rather than copying it.
-- **Docs:** update the plugin README and CHANGELOG with the behavior change.
+- **Docs:** update the CHANGELOG and the page that covers the behavior: the plugin README for users, or `docs/how-it-works.md`, `docs/reference.md`, `docs/safety.md` or `docs/troubleshooting.md`.
 
 ## Releasing (maintainer)
 

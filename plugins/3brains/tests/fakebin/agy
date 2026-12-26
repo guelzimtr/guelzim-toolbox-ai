@@ -4,16 +4,24 @@ import os, sys, pathlib, subprocess, time
 name = pathlib.Path(sys.argv[0]).name
 mode = os.environ.get("FAKE_MODE", "ok")
 log = os.environ.get("FAKE_LOG")
-if log:
+if log and "--help" not in sys.argv:
     with open(log, "a") as f:
         f.write(name + "\n")
 if "--version" in sys.argv:
     print(f"{name} 0.0.0-fake"); sys.exit(0)
 if "--help" in sys.argv:
-    print("usage: --sandbox --model --effort"); sys.exit(0)
+    print(os.environ.get("FAKE_HELP", "usage: --sandbox --model --effort --settings")); sys.exit(int(os.environ.get("FAKE_HELP_EXIT", "0")))
 counter = pathlib.Path(os.environ.get("FAKE_COUNTER", ".fake_counter"))
 n = int(counter.read_text()) if counter.exists() else 0
 counter.write_text(str(n + 1))
+if os.environ.get("FAKE_ARGV"):
+    import json
+    pathlib.Path(os.environ["FAKE_ARGV"]).write_text(json.dumps(sys.argv))
+if "-p" in sys.argv and ".brief" in sys.argv[sys.argv.index("-p") + 1]:
+    prompt = sys.argv[sys.argv.index("-p") + 1]
+    path = pathlib.Path(prompt.split("follow its instructions: ", 1)[1])
+    assert path.is_absolute() and path.stat().st_mode & 0o777 == 0o600
+    sys.argv[sys.argv.index("-p") + 1] = prompt + "\n\n" + path.read_text()
 if os.environ.get("FAKE_BRIEF"):
     brief = sys.argv[sys.argv.index("-p") + 1] if "-p" in sys.argv else sys.stdin.read()
     pathlib.Path(os.environ["FAKE_BRIEF"]).write_text(brief)
@@ -50,6 +58,10 @@ if mode.startswith("escaped_"):
     if mode == "escaped_transient":
         print("HTTP 429 Too Many Requests", file=sys.stderr); sys.exit(1)
     time.sleep(20); sys.exit(0)
+if mode in ("success_banner", "failed_banner"):
+    print(os.environ.get("FAKE_STDOUT", "You've hit your usage limit.\nResets in 3 hours."))
+    print(os.environ.get("FAKE_STDERR", ""), file=sys.stderr)
+    sys.exit(int(mode == "failed_banner"))
 if mode == "quoted_limit":
     # a transcript that quotes limit messages, then an unrelated failure at the end
     print("You've hit your usage limit. Resets in 3 hours.\n" + "running step\n" * 30

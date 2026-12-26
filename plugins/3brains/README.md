@@ -1,143 +1,153 @@
-# 3brains plugin (v0.3.0)
+# 3brains plugin (v0.4.0)
 
-Multi-agent development orchestration for Claude Code. Antigravity plans, Codex and Claude implement (optionally in parallel git worktrees), an independent reviewer checks the result, and usage-limit failover keeps work moving when an agent runs out of quota.
+Give Claude Code a development task and let three AI agents share the work: Antigravity (`agy`) plans it, Codex or Claude writes the code, and an independent reviewer checks the result. You get the changes in your working tree, with test results and a review verdict. Nothing is committed or pushed unless you ask.
 
-## Contents
+```mermaid
+flowchart LR
+    T([Your task]) --> P[Plan<br/>agy]
+    P --> I[Implement<br/>Codex or Claude]
+    I --> G[Gates<br/>tests, lint, secrets]
+    G --> R[Review<br/>separate Claude agent]
+    R -->|blocking findings| I
+    R -->|approved| D([Report and<br/>uncommitted changes])
+```
 
-- Skills (user-invoked only):
-  - `/3brains [--lite] [--fast|--careful] [--split|--codex|--claude] <task>`: full rigor by default, `--lite` for the size-scaled flow.
-  - `/3brains-lite ...`: alias for `3brains --lite`.
-  - `/3brains-doctor`: preflight checks.
-  - `/3brains-setup`: one-step agy read-only access setup (also runs automatically in `/3brains` when agy is used).
-- Agents: `claude-developer` (Claude implements a slice), `security-reviewer` (independent review).
-- `scripts/b3.py`: deterministic mechanics. `classify`, `limits`, `run` (Codex and agy), `split`, `gates`, `runlog`, `guard`, `agy-permissions`, `doctor`.
-- `hooks/hooks.json` plus `scripts/guard.py`: PreToolUse guard for active runs, with strict defaults for unsafe guard state.
-- `skills/3brains/references/`: `protocol.md` (single source of orchestration rules) and `review-rubric.md` (Codex fallback reviewer).
+- [Quick start](#quick-start)
+- [Choose a mode](#choose-a-mode)
+- [Who does what](#who-does-what)
+- [What it will not do](#what-it-will-not-do)
+- [Privacy and cost](#privacy-and-cost)
+- [Configuration](#configuration)
+- [What it leaves on your machine](#what-it-leaves-on-your-machine)
+- [Known limits](#known-limits)
+- [More documentation](#more-documentation)
 
-## Install from the marketplace
+## Quick start
+
+You need Python 3.8+, git, and the `codex` and `agy` CLIs, installed and signed in.
 
 ```
 /plugin marketplace add guelzimtr/guelzim-toolbox-ai
 /plugin install 3brains@guelzim-toolbox-ai
 ```
 
-## Requirements
+Restart Claude Code, then run these once:
 
-- Python 3.8+, git (worktrees), `codex` and `agy` CLIs installed and authenticated.
-- Optional: `CODEX_MODEL` to pin the Codex model; `B3_AGY_EXTRA_ARGS` for agy model flags; `gitleaks`, `ruff`, `shellcheck` for gates; `B3_SEMGREP_CONFIG` (local ruleset) for SAST; `B3_ALLOW_NETWORK_AUDIT=1` to allow dependency audits.
-
-## What happens in a run
-
-The orchestration rules are in [protocol.md](skills/3brains/references/protocol.md).
-
-1. **Baseline.** Claude runs `doctor`. If agy is needed, `setup-agy --if-needed` merges the base allow rules into its settings, backs up an existing file when changed, and probes headless access. A failed preflight stops the run. An inconclusive probe is reported and will be retried on the next setup. Claude then reads project instructions, git status and cached limits.
-2. **Plan.** Claude writes the objective and file scope to `.3brains/briefs/` and asks agy for a plan. Claude checks and refines the reply. Lite mode can use a local plan or skip this phase.
-3. **Implement.** Claude enables the guard and delegates to Codex or Claude. Independent slices use detached worktrees recorded in `.3brains/worktrees.json`. The orchestrator collects binary patches, checks their scopes and overlaps, applies them together, and cleans the tracked worktrees. Conflicts or uncollected edits stop cleanup.
-4. **Gates and review.** Claude runs the tests, lint and security gates on the merged result (see [Gates](#gates)), then gives the diffs and gate results to an independent reviewer. Lite mode scales review to task size. Failed gates and blocking findings go back to the implementer. An `INCOMPLETE` result (no tests ran) is resolved or reported, never treated as a pass.
-5. **Remediate and validate.** The implementer fixes the findings within the cycle limit. Claude reruns the gates and verifies the acceptance criteria. Unresolved blocking findings are reported. The guard is turned off on every exit path.
-6. **Report.** Claude reports agent contributions, validation results, skipped gates, remaining risks and the run log. Usage-limit failover is announced and logged. The remaining work can be handed to a substitute with the existing changes intact.
-
-During each external agent call, `b3 run` checks the brief for likely credentials and checks the cached limit before starting the CLI. It records the state needed for the scope check and prints short progress messages on stderr. The final attempt’s full stdout and stderr go in `.3brains/runs/<id>.out`, and the run outcome goes in `runs.jsonl`. Brief refusals and cached limits stop before agent invocation.
-
-## What Codex does
-
-```sh
-codex exec --sandbox workspace-write -c 'model_reasoning_effort="<effort>"' -
-codex exec --sandbox read-only -c 'model_reasoning_effort="<effort>"' -
+```
+/3brains:3brains-setup      # give agy read-only commands
+/3brains:3brains-doctor     # check that everything is ready
 ```
 
-The first command is for implementation and remediation, the second for review. If `CODEX_MODEL` is set, `b3` adds `-m "$CODEX_MODEL"` before the reasoning option. Codex receives the brief through stdin and runs in the requested working directory. The provider receives the brief and whatever files the agent reads. The CLI's workspace-write sandbox permits workspace edits within its configured permissions, and read-only permits inspection. `--files` is a scope check, separate from the CLI sandbox.
+Then, inside a git repository:
 
-For implementation and remediation, `b3` records HEAD and dirty-file content fingerprints before invoking Codex. Afterwards it compares both, even after failure, and reports changed paths, out-of-scope edits and any HEAD movement. If it cannot record the initial state, it does not invoke Codex. An unverifiable final state is an error. It does not undo edits. Review uses the read-only sandbox and does not perform the writing-run scope check.
-
-Codex timeouts for low, medium and high effort are 600, 1200 and 2400 seconds. Implementation replies show the last 3000 characters by default (`B3_MAX_OUT_IMPLEMENT`). Reviews show up to 60000 (`B3_MAX_OUT`).
-
-## What agy does
-
-```sh
-agy --mode plan -p "<fixed headless preamble and brief>"
+```
+/3brains:3brains-lite fix the date parsing bug in the CSV import
 ```
 
-If set, `B3_AGY_EXTRA_ARGS` is split into additional arguments. The preamble lists the base allowed commands from `AGY_ALLOW`, warns that a command outside the list can end the headless run without output, requests built-in file viewing, forbids pipes, redirects, chaining and file writes, and asks for the complete plan in the reply. The original brief is scanned for likely credentials first. The brief is passed as a `-p` argument, so it is visible in the local process list. The provider receives the brief and whatever files the agent reads.
+Claude tells you in one line what happens at each step and who is doing it. At the end it reports what changed, who wrote it, which checks ran or were skipped, the open risks and how to undo the change.
 
-Plan mode and agy's permission settings govern access. The base allow rules cover specific git inspection commands and file inspection utilities. They are prefix rules, have no path restriction, and can permit flags with write effects (for example `git diff --output=`). Built-in tools and shell readers can read reachable files. `--with-readers` explicitly adds `cat`, `head` and `tail`; `--with-deny` adds specific deny rules. The workflow asks agy to produce text only. `b3` checks its exit code and reply for permission errors, empty output, announcements and plan-file references. It does not perform a writing-run scope check for agy.
+A clean working tree is not required, but it makes the result easier to review and undo. Your existing uncommitted changes are left alone.
 
-agy timeouts for low, medium and high effort are 180, 420 and 900 seconds. Effort controls the requested depth of the plan and timeout. Model flags can be configured through `B3_AGY_EXTRA_ARGS`. The reply is capped at 60000 characters by default (`B3_MAX_OUT`).
+## Choose a mode
 
-## Run results and retries
+| Command | Use it for | Planning | Review | Fix rounds |
+|---|---|---|---|---|
+| `/3brains:3brains-lite <task>` | Everyday work | Scaled to task size | Scaled to task size | 1 |
+| `/3brains:3brains <task>` | Large or risky changes | Always agy | Always independent | Up to 3 |
 
-Both agents run in their own process session. The wrapper kills the process group and reaps the agent on every exit path, including successful runs, timeouts, keyboard interrupts, SIGTERM and SIGHUP. SIGTERM and SIGHUP exit with 128 plus the signal number. A process that left the group cannot be killed this way: `b3` waits at most 5 seconds for its output once the agent has ended, keeps the agent's real result and prints `DETACHED_PROCESS`, because that process may still be running and writing files. A signal that was already ignored, such as SIGHUP under `nohup`, stays ignored. Invalid UTF-8 in agent output is replaced so result checks and logs can continue. `--timeout` overrides the default for each attempt, and `B3_TIMEOUT_SCALE` scales the defaults. A transient failure is retried once after 30 seconds (`B3_RETRY_DELAY`), except when a writing agent has changed files, its changes cannot be checked, or it left a detached process behind. Repeated rate limiting is recorded as a usage limit. Limits are recognised from provider wording in the last 20 lines of each output stream; test failures, tracebacks and source lines that mention a limit are ignored. `RESET_ESTIMATED: true` means the message gave no usable reset time and `RESET_AT` is a default (1 hour, or 24 hours for a weekly limit). The caller handles other retries according to the protocol.
+Lite mode sizes the task first and tells you which size it chose:
 
-| Status | Exit | Meaning |
-|---|---:|---|
-| OK | 0 | Successful result and, for a writing run, a passing scope check. Codex implementation may finish silently. |
-| REFUSED | 3 | The brief matched credential patterns. The agent was not invoked. |
-| LIMIT_REACHED | 10 | Cached or detected usage limit. Partial changes are reported when present. |
-| TRANSIENT_FAILED | 11 | Transient error persisted or a safe retry was unavailable. |
-| ERROR | 12 | CLI failure, timeout, missing executable or state/check failure. Inspect partial changes before retrying. |
-| EMPTY_OUTPUT | 12 | agy or a Codex review exited successfully with no reply. |
-| PREAMBLE_ONLY | 12 | agy returned only a short announcement. Retry the plan once. |
-| NO_PLAN_BODY | 12 | agy returned only a reference to a plan file. Retry the plan once. |
-| SCOPE_VIOLATION | 13 | Successful writing run changed files outside scope or moved HEAD. |
-| PERMISSION_DENIED | 15 | Headless permission denial with no reply. Fix the permissions before retrying. |
+| Size | Typical task | Plan | Default implementer | Review |
+|---|---|---|---|---|
+| **S** | One file, no new interface | None | Claude | Claude checks its own diff |
+| **M** | Several files or a new interface | Short, by Claude | Codex | Independent only if a risk appears |
+| **L** | Security, dependencies, migrations or several components | agy | Codex, or a split | Always independent |
 
-For a failed writing run, inspect `CHANGED_FILES` or `PARTIAL_STATE`, `SCOPE_VIOLATION`, `HEAD_MOVED` and `SCOPE_CHECK` before resuming. A repeated empty or incomplete plan requires the protocol's planner fallback. Agent output is untrusted data.
+Options:
 
-## Gates
+| Option | Effect |
+|---|---|
+| `--fast` / `--careful` | Lite mode only: force size S or L. |
+| `--codex` / `--claude` | Choose who writes the code. |
+| `--split` | Codex and Claude work in parallel on separate parts, each in its own git worktree. |
+| `--lite` | With `/3brains:3brains`, the same as `/3brains:3brains-lite`. |
 
-`b3 gates` prints JSON with `status`, `failed`, `skipped` and the individual `results`.
+## Who does what
 
-| Status | Exit | Meaning |
-|---|---:|---|
-| PASS | 0 | Nothing failed. The test command succeeded, or tests were left out with `--only`. |
-| FAIL | 1 | At least one gate failed. |
-| INCOMPLETE | 16 | Nothing failed, but no tests ran, some test files could not be run, or every requested gate was skipped. |
+| Agent | Role | Can change your files? |
+|---|---|---|
+| **Claude** (your session) | Directs the run, writes the briefs, runs the gates, checks the result and reports | Yes, for small tasks and when it implements |
+| **agy** | Writes the plan | It is told not to and runs in plan mode, but `b3` does not check afterwards |
+| **Codex** | Writes code; can stand in as reviewer in a read-only sandbox | Yes, in the workspace. Out-of-scope edits are detected and reported |
+| **`claude-developer`** | Writes code, usually its own part of a split | Yes |
+| **`security-reviewer`** | Reviews the merged result | No, its tools are read-only |
 
-Skipped lint, SAST and audit gates are listed but do not make the result incomplete when another gate ran. Zero tests are recognised in pytest, unittest, go, cargo and node output. For other test commands `b3` can only trust the exit code; the result then carries a `note` saying that the output does not show whether any test ran. Unknown names in `--only` are an error (exit 12). The test command is the first match of: `--test-cmd`, `test_cmd` in `.3brains.json`, `npm test`, pytest or `unittest`, `go test`, `cargo test`, `make test`. To set it for a project, commit `.3brains.json` in the repository root (a file in the `gates` working directory takes precedence):
+If an agent reaches its usage limit, another one takes over and Claude tells you. For any other failure, Claude asks before using a substitute. [How it works](docs/how-it-works.md) explains each step.
+
+## What it will not do
+
+- **Commit, push, tag or deploy** without your explicit permission. While code is being written, a guard hook blocks these commands in the forms it recognises.
+- **Undo your work.** It never reverts or overwrites your uncommitted changes.
+- **Send a brief that looks like it contains credentials.** `b3` refuses to start the agent.
+- **Hide missing checks.** If no tests ran, the result is `INCOMPLETE`, not a pass.
+
+The guard is a safety net, not a sandbox: scripts and unusual shell syntax can get past it. Read [Safety](docs/safety.md) before using the plugin on sensitive code.
+
+## Privacy and cost
+
+- **What leaves your machine:** Codex and agy send the brief, and any files they choose to read, to their providers. Do not use the plugin on code you may not share with them.
+- **What it uses:** each run draws on your Codex, agy and Claude quotas. Lite mode uses the least.
+- **Local transcripts:** full agent output is kept in `.3brains/runs/` and can contain source code or secrets. Redact it before sharing.
+
+## Configuration
+
+None of this is required.
+
+**Tell the plugin how to run your tests.** It detects npm, pytest, unittest, Go, Cargo and `make test`. For anything else, commit a `.3brains.json` file in the repository root:
 
 ```json
 {"test_cmd": "cd backend && python3 -m unittest discover -s tests"}
 ```
 
-The command runs in a shell from the directory that holds the file, with the same trust as an `npm test` script: check it before running gates on code you do not trust. An invalid file is an error (exit 12).
+**Pick models and effort** with environment variables:
 
-## Safe to re-run
-
-- `agy-permissions apply` merges missing rules only, preserving settings and file mode. Existing settings links are resolved to the real file. Invalid JSON, non-list allow/deny values and dangling links are refused. Each update of an existing file creates a unique backup beside the real file. An unchanged file is left alone.
-- `setup-agy --if-needed` skips a probe only when the rules are present and a successful probe marker matches the current settings. Legacy markers without proof of a passing probe trigger a fresh probe. The probe passes only if the CLI exits successfully and returns the expected `true` or `false` for the current directory. Inconclusive answers get one retry and a WARN with no cached success. A permission denial is a FAIL.
-- `split create` validates all slice names and paths before creation. Clean, registered slices at the current HEAD are reused. Dirty, stale or foreign paths are conflicts (exit 14). If creation fails, newly created worktrees are rolled back. Creation requires a main worktree with its own `.git` directory; submodules and separate git directories are refused.
-- `split collect` stages the slice and writes an identical patch for unchanged state. New nested Git repositories are refused because the patch cannot carry their contents. `split apply` checks overlapping paths, skips already-applied patches and treats empty patches as a no-op. A conflict (exit 14) prevents the remaining patches from being applied. When there are no patches left, it reports `ALREADY_APPLIED`.
-- `split clean` operates on manifest entries only. Untracked, unsafe or foreign worktree paths and uncollected edits or ignored files are refused (exit 3). Ignored files are reported separately with example paths; delete them or use `--force` to discard them from a verified tracked worktree. Missing tracked worktrees and their Git registrations are removed. A repeated clean is a no-op.
-- `guard on` renews the guard with the given roots and permissions. `guard off` removes the guard file, including a guard-file symlink itself. Remove a symlinked `.3brains` directory link by hand.
-
-## Safety model and residual limits
-
-- The guard hook is active with an unexpired guard (4 hours by default) and uses strict defaults if guard state is unreadable, malformed or symlinked. In the command forms it recognises, it blocks history-changing git commands unless explicitly enabled, pushes, tag creation/deletion, listed destructive git operations, deploy/publish commands, GitHub mutations and remote-code pipes. It inspects compound shell commands, common command prefixes, substitutions and literal shell input. Unexpected inspection errors block the operation.
-- The guard checks direct Write/Edit paths and common Bash write targets, including redirects. Protected paths include secret files and directories and `.3brains/guard.json`, `limits.json`, `worktrees.json` and `.lock`. Briefs are writable. Bash has exceptions for standard device streams and the system temporary directory.
-- The guard is a safety net, not a sandbox. Bash targets containing unresolved variables are skipped. Interpreters, scripts, shell expansion and unsupported shell syntax can bypass it. Git-ignored files are not checked by writing-run scope checks. The plugin's orchestration does not commit, push or deploy.
-- Runtime state rejects symlinked directories and files. User-selected brief and apply-patch inputs may be reached through a symlinked parent directory; the final file must be regular and free of symlinks. File updates use private temporary files and atomic replacement; state read-modify-write operations use a common advisory lock when `fcntl` is available. The lock is released before an external agent runs.
-- Network-dependent gates (registry SAST rules, dependency audits) are off by default. Credential pattern matching is limited, and the full transcripts can contain source code and secrets.
-
-## Runtime state (in the target repo, git-excluded)
-
-`.3brains/` contains `.lock`, `limits.json`, `guard.json`, `worktrees.json`, `agy_probe_ok`, `briefs/`, `patches/` and `runs/` (full outputs and `runs.jsonl`). The directory is private (0700), and newly written state, patches and transcripts use mode 0600. The git `info/exclude` entry is added once, preserving the file's existing mode.
-
-## Development
-
-```
-python3 -m unittest discover -s tests -v
-python3 scripts/check_release.py
+```sh
+export CODEX_MODEL="<model name>"               # model for Codex
+export B3_AGY_EXTRA_ARGS="--effort high"        # extra flags for agy
 ```
 
-Tests use fake `codex` and `agy` binaries (`tests/fakebin`) to simulate success, daily and weekly limits, transient errors, scope violations and outages. Real CLI output may differ: trigger a real limit once and adjust the patterns in `scripts/b3.py` (`STRONG_RE`, `RATE_RE`, `SERVER_RE`, reset parsing), then add the observed message to the tests.
+**Enable more checks** by installing `ruff`, `shellcheck`, `golangci-lint` or `gitleaks`. SAST and dependency audits are off until you turn them on. All settings are in the [reference](docs/reference.md#environment-variables).
+
+## What it leaves on your machine
+
+| Where | What | How to remove it |
+|---|---|---|
+| `.3brains/` in each repository | Briefs, patches, transcripts, limits and guard state. Excluded from git and readable only by you | Delete the folder when no run is active. If you used a split, run [`split clean`](docs/reference.md#split) first |
+| `<repository>-wt-<part>` beside the repository | Split worktrees, normally removed during the run | `split clean` |
+| `.git/info/exclude` | One line that ignores `.3brains/` | Delete the line |
+| `~/.gemini/antigravity-cli/settings.json` | Read-only command rules for agy, with a backup next to the file | Delete the rules or restore the backup |
 
 ## Known limits
 
-- Limit detection depends on the CLIs' real messages, which are unverified.
-- Claude agents cannot report their own limit; the orchestrator records it from the Agent tool error.
-- Worktrees start from HEAD and exclude uncommitted changes in the main tree (the script warns).
-- agy effort only changes timeout and requested depth unless a model flag is configured.
+- The guard and the scope check do not catch everything. See [Safety](docs/safety.md#what-the-guard-cannot-catch).
+- Usage-limit wording was taken from the CLIs, but a real limit has not been triggered in testing. If one is missed, [open an issue](../../CONTRIBUTING.md) with the redacted message.
+- Split worktrees start from your last commit, so they do not include uncommitted changes. Claude warns you about this.
+- The effort level sets agy's timeout only. To change how hard it thinks, use `B3_AGY_EXTRA_ARGS`.
+- Tested on Linux. macOS is supported by design but has not been tested. Windows is not supported.
+
+## More documentation
+
+| Page | What it covers |
+|---|---|
+| [How it works](docs/how-it-works.md) | Each step of a run, and exactly how Codex and agy are called |
+| [Reference](docs/reference.md) | `b3.py` commands, result statuses, exit codes, gates and settings |
+| [Safety](docs/safety.md) | The guard, scope checks, what is safe to repeat, and what can get through |
+| [Troubleshooting](docs/troubleshooting.md) | Common problems and fixes |
+| [Changelog](CHANGELOG.md) | Changes in each version |
+| [Protocol](skills/3brains/references/protocol.md) | The rules Claude follows during a run |
+
+To work on the plugin itself, see [CONTRIBUTING.md](../../CONTRIBUTING.md). To report a vulnerability, see [SECURITY.md](../../SECURITY.md).
 
 ## License
 
-Apache License 2.0. See `LICENSE` and `NOTICE`. Copyright 2026 Tarik GUELZIM.
+Apache License 2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE). Copyright 2026 Tarik GUELZIM.

@@ -1,0 +1,98 @@
+# Troubleshooting
+
+[Back to the 3brains guide](../README.md)
+
+Start with `/3brains:3brains-doctor`. It checks the tools, agy access and the plugin itself, and explains how to fix each warning.
+
+Some fixes below run `b3.py` directly. In a terminal, set its path once, then run it from your repository:
+
+```sh
+B3="$(ls ~/.claude/plugins/cache/guelzim-toolbox-ai/3brains/*/scripts/b3.py | sort -V | tail -1)"
+python3 "$B3" version
+```
+
+If the version is not the one you installed, choose the right folder by hand.
+
+## The guard blocks a command you want to run
+
+The message starts with `3brains guard:`. During a run, this is expected. If the run is over, turn the guard off:
+
+```sh
+python3 "$B3" guard status
+python3 "$B3" guard off
+```
+
+If `.3brains` itself is a symlink, remove the link by hand first.
+
+`inspection timed out` or `could not inspect` means that the command was too long or complex to check: split it, or use literal paths. `cannot verify the write target` means that a variable is unknown: write the path out.
+
+## agy returns nothing or `PERMISSION_DENIED`
+
+agy tried a command that is not on its allow list, and it cannot ask you in a headless run.
+
+1. Run `/3brains:3brains-setup`.
+2. If it still fails, run `agy` interactively once to see which command it asks for, then add that exact rule to your agy settings.
+
+Use `--with-readers` only if you accept that agy can then read any file you can read with `cat`, `head` and `tail`.
+
+## `PREAMBLE_ONLY`, `NO_PLAN_BODY` or `EMPTY_OUTPUT`
+
+A short usage-limit banner alone on stdout, or on stderr when stdout is empty, can produce `LIMIT_REACHED` even on exit 0 for agy and Codex review.
+
+The agent ended without a usable answer. For a plan, Claude retries once and then asks you before planning without agy.
+
+## An agent is reported as limited, but it works again
+
+`b3` waits for the reset time, which can be an estimate. Clear it:
+
+```sh
+python3 "$B3" limits status
+python3 "$B3" limits clear codex      # or agy, claude
+```
+
+## A real usage limit is reported as `ERROR`
+
+The provider's wording is not recognised yet. Record the limit yourself so the run can continue, then [report the message](../../../CONTRIBUTING.md):
+
+```sh
+python3 "$B3" limits record codex --seconds 3600 --scope daily
+```
+
+## Gates report `INCOMPLETE`
+
+Check each suite in the tests result. A single empty or unavailable suite can make the run incomplete even when another passed. The `detail` field says why. Set the test command for the project in `.3brains.json`, or pass it once:
+
+```sh
+python3 "$B3" gates --test-cmd "<command>"
+```
+
+## agy cannot read the brief
+
+Check whether its file viewer can reach the main checkout’s private runs directory from the selected worktree. Check `NOTE` for missing session rules. An empty, incomplete or permission-denied reply needs investigation. Avoid putting credentials in extra arguments.
+
+**Run retention defaults to 30 days.** Each run deletes older transcripts (named like `20260101T123456-a1b2c3.out` in `.3brains/runs/`) and older patches in `.3brains/patches/` whose worktree is no longer tracked. `B3_KEEP_RUNS_DAYS` changes the number of days; `0` or a negative value keeps both, and an invalid value means 30. A temporary `.brief` copy left by a killed run is deleted after one day, whatever the setting. The run log and your own briefs stay until you remove them.
+
+## The secret gate fails on a test fixture
+
+The built-in scan reports up to 50 locations and rule IDs. It reads each changed text file in full across the repository, so it also finds fake keys that were already there. Check that the match really is fake, then split the string in the source, for example `"AKIA" "ABC..."` in Python.
+
+## `SCOPE_VIOLATION` (exit 13)
+
+Review the paths and HEAD before continuing. A concurrent editor can trigger exit 13, including during review or planning. Check staged changes, ignored credentials, Git configuration, hooks and `.git/info`. `REFS_MOVED` names branches, tags or the stash that changed; your own commit or `git fetch --tags` during the run has the same effect. Use `git diff --cached` for findings marked `(staged)`. A failed final snapshot returns 12. Restore access to Git and inspect partial edits before retrying.
+
+## `split clean` refuses (exit 3)
+
+A worktree contains edits that were not collected, or ignored files such as build output. Look at them first. `split clean --force` deletes them.
+
+## The plugin does not update
+
+```sh
+claude plugin marketplace update guelzim-toolbox-ai
+claude plugin update 3brains@guelzim-toolbox-ai
+```
+
+Restart Claude Code. If it still shows the old version, uninstall the plugin and install it again.
+
+## Still stuck?
+
+[Open an issue](https://github.com/guelzimtr/guelzim-toolbox-ai/issues) with the plugin, `codex` and `agy` versions, your operating system, the command and the redacted error. Never paste credentials or an unredacted transcript.

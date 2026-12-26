@@ -1,5 +1,38 @@
 # Changelog
 
+## [0.4.0] - 2026-12-26
+
+Behaviour changes to check when upgrading:
+- Every agent run is now checked, not only writing ones. An edit during an agy plan or a Codex review exits 13.
+- Some changes violate the scope whatever `--files` says: ignored credentials, Git config, hooks and info files, and moved branches, tags or stash (`REFS_MOVED`). In `--files`, `*` no longer crosses `/`; use `**`.
+- Transcripts, and patches of removed worktrees, are deleted after 30 days. Set `B3_KEEP_RUNS_DAYS=0` to keep them.
+- While the guard is on, reading a secret file is blocked too, and a write to a path the guard cannot resolve is refused.
+- `gates` runs every detected test suite, and `make test` only when there is no other.
+
+Guard:
+- Reads: checks Read, Grep and Bash paths, globs and git objects for credential names. `.env.example` and source files such as `credentials.py` are not secrets. Folder searches can still expose secrets.
+- Writes: covers downloads, uploads, archives, permission changes, more ways of deleting a whole write root, and `.3brains.json`. It resolves simple variables, globs and braces.
+- `find`: only a real name filter allows deletion, and `-exec` commands are checked with the paths they would get. Write commands behind `xargs`, and `scp` or `rsync` to a remote host, are refused.
+- Commands: looks inside shell options, package launchers (`npx`, `pnpm exec`, `yarn dlx`) and Git aliases. Blocks pulls, risky Git configuration, remote, ref, reflog and pruning commands, and more publishing forms. `gh` uses a read-only allow list.
+- An inspection that takes longer than 7 seconds is refused, because a hook that times out does not block. The guard is also found from the project folder and the target file.
+- Ordinary globs, `jq`, `sed` and `awk` programs, inline code, commit messages and search patterns are not mistaken for protected paths.
+
+Scope checks:
+- New `scope start` and `scope check` for edits by Claude, also used on the main checkout during split runs.
+- Detect branch switches, index changes, and edits in dirty submodules (also those git is told to ignore) and nested repositories. Hook files tracked in the repository follow the scope, and ignored key files in dependency folders do not count.
+- A failed snapshot says why. An interrupted run reports `SCOPE_CHECK: UNVERIFIED`.
+- Writing runs and `scope start` renew an active guard.
+
+Agent runs and secrets:
+- Recognised credentials are redacted in transcripts, status fields, limits, gate results, the run log and error messages.
+- The secret scan covers staged content and the whole repository, reports locations only, and fails on read errors. It knows more token formats, ignores ordinary words in names such as `cache_key`, and no longer slows down on long runs of characters.
+- agy receives the brief as a temporary private file instead of an argument, and session deny rules when the CLI supports them.
+- Usage limits: recognises short limit replies with exit 0 and the current Codex wording, and no longer reports `PERMISSION_DENIED` because a transcript quoted that text before the limit message.
+- `codex --mode plan` runs in the read-only sandbox, needs a reply and may not change files.
+- A long agy plan that mentions an unreadable file is no longer rejected.
+
+Documentation: the README is now a short user guide. Details moved to `docs/` (how it works, reference, safety, troubleshooting). Corrected: `--fast` and `--careful` apply to lite mode only, commands are shown in their full `/3brains:` form, and the notes on limit detection match the code.
+
 ## [0.3.0] - 2026-12-23
 
 Behaviour changes to check when upgrading:

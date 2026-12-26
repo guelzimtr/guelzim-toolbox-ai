@@ -60,6 +60,8 @@ class TestClassify(unittest.TestCase):
         self.assertEqual(c("error at line 502 of parser.c")["kind"], "ERROR")
 
     def test_real_limit_messages(self):
+        known_ok = {"You have exhausted your capacity on this model.",
+                    "You hit your spend cap set in your workspace. Increase your spend cap to continue."}
         # wording found in codex-cli 0.174.0 and agy 1.6.2, plus common provider error codes
         for text in ("You've hit your usage limit.", "ERROR: You've reached your usage limit. Try again later.",
                      "You have reached your workspace credit limit", "You are out of credits.",
@@ -71,6 +73,9 @@ class TestClassify(unittest.TestCase):
                      '{"error":{"type":"usage_limit_reached"}}', '{"code":"insufficient_quota"}'):
             with self.subTest(text=text):
                 self.assertEqual(b3.classify(text)["kind"], "LIMIT")
+                if not text.startswith("{"):
+                    expected = "OK" if text in known_ok else "LIMIT"
+                    self.assertEqual(b3.classify_run("", text, 0, False, True)["kind"], expected)
         for text in ("HTTP 429 rate limit", "rate_limit_exceeded", "RESOURCE_EXHAUSTED", "rateLimitExceeded", "RateLimitError: slow down"):
             with self.subTest(text=text):
                 self.assertEqual(b3.classify(text)["kind"], "TRANSIENT")
@@ -270,7 +275,7 @@ class TestRun(Base):
     def test_review_mode_read_only(self):
         r = self.b3("run", "codex", "--mode", "review", "--brief", str(self.tmp / "brief.md"))
         self.assertEqual(r.returncode, 0)
-        self.assertNotIn("CHANGED_FILES", r.stdout)
+        self.assertIn("CHANGED_FILES: []", r.stdout)
 
     def test_runlog_written(self):
         self.b3("run", "codex", "--brief", str(self.tmp / "brief.md"))
@@ -284,6 +289,41 @@ class TestRun(Base):
 
 
 class TestSilentFailures(Base):
+    def test_success_limit_banner(self):
+        for agent, mode, env in (("agy", "plan", {}), ("codex", "review", {"FAKE_STDOUT": "", "FAKE_STDERR": "Error: Your quota exceeded"})):
+            r = self.b3("run", agent, "--mode", mode, "--brief", str(self.tmp / "brief.md"), mode="success_banner", extra=env)
+            self.assertEqual(r.returncode, 10, r.stdout + r.stderr)
+            self.assertIn("STATUS: LIMIT_REACHED", r.stdout)
+            self.assertIn(agent, json.loads((self.repo / ".3brains/limits.json").read_text()))
+
+    def test_success_reply_and_permission_precedence(self):
+        for mode in ("implement", "remediate", "review"):
+            env = {"FAKE_STDOUT": "APPROVED.", "FAKE_STDERR": "Quota exceeded"} if mode == "review" else {}
+            r = self.b3("run", "codex", "--mode", mode, "--brief", str(self.tmp / "brief.md"), mode="success_banner", extra=env)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        r = self.b3("run", "agy", "--brief", str(self.tmp / "brief.md"), mode="failed_banner",
+                    extra={"FAKE_STDOUT": "", "FAKE_STDERR": "You've hit your usage limit. Permission denied"})
+        self.assertEqual(r.returncode, b3.EXIT_PERMISSION, r.stdout)
+        self.assertEqual(json.loads(self.b3("limits", "status").stdout), {})
+
+    def test_banner_boundaries(self):
+        for tail in ("Retry.", "Retry later.", "Retry in 5m."):
+            self.assertEqual(b3.classify_run("", "Quota exceeded. " + tail, 0, False, True)["kind"], "LIMIT")
+        self.assertEqual(b3.classify_run("", "Quota exceeded. Retry handling looks right.", 0, False, True)["kind"], "OK")
+        limit = "Usage limit reached."
+        for reply in ("APPROVED. Handles usage limit reached.", "Update b3.py classify() for usage limit reached.",
+                      limit + "\n- Retry", limit + "\nReview complete", limit + " `code`",
+                      "Quota exceeded errors are now handled correctly.", "Usage limit reached handling looks right.",
+                      "Usage limit reached: handling looks right.", "Quota exceeded. The retry path handles this correctly. Approved.",
+                      "Quota exceeded. Retry later. Approved.", limit + " AssertionError", limit.ljust(400), limit + "\nRetry" * 4, limit + " resets in 2 seconds"):
+            self.assertEqual(b3.classify_run("", reply, 0, False, True)["kind"], "OK", reply)
+        self.assertEqual(b3.classify(limit, 0)["kind"], "OK")
+        self.assertEqual(b3.classify_run("", limit, 0, True, True), b3.classify_run("", limit, 0, True))
+        self.assertEqual(b3.classify_run("", "Error: You've hit your usage limit.\n\nUpgrade now\nRetry later\nResets in 1 hour",
+                                         0, False, True)["kind"], "LIMIT")
+        self.assertEqual(b3.classify_run("", "You've hit your usage limit. Upgrade to Pro (https://example.com/pro), or try again in 3 hours.",
+                                         0, False, True)["kind"], "LIMIT")
+
     def test_permission_denied_is_not_ok(self):
         r = self.b3("run", "agy", "--mode", "plan", "--effort", "high", "--brief", str(self.tmp / "brief.md"), mode="perm_denied")
         self.assertEqual(r.returncode, b3.EXIT_PERMISSION, r.stdout + r.stderr)
@@ -319,6 +359,7 @@ class TestSilentFailures(Base):
 
     def test_is_preamble_only_unit(self):
         self.assertTrue(b3.is_preamble_only("I'll check the repository metadata before drafting the execution plan."))
+        self.assertTrue(b3.is_preamble_only("I\u2019ll check the repository metadata first."))
         self.assertFalse(b3.is_preamble_only(""))
         self.assertFalse(b3.is_preamble_only("I'll do it.\n\n# Plan\n- step one"))
         self.assertFalse(b3.is_preamble_only("x" * 500))
@@ -451,6 +492,113 @@ class TestGuard(Base):
 
 
 class TestGatesDoctor(Base):
+    def test_changed_files_from_subdirectory(self):
+        key = "AKIA" + "A" * 16
+        dest = 'é "x"\nfile'
+        self.write_test(key + "\n" + "same\n" * 40, "old")
+        self.git("add", "old")
+        self.git("commit", "-qm", "base")
+        self.git("mv", "old", dest)
+        self.write_test(key + "\n" + "same\n" * 40 + "edit", dest)
+        self.write_test("x" * 1000001 + "\n" + key + " " + key + "\npassword =\n'abcdefgh'", "new")
+        (self.repo / "bad").write_bytes(b"\xff\n" + key.encode())
+        (self.repo / "binary").write_bytes(b"\0" + key.encode())
+        (self.repo / "link").symlink_to("new")
+        r = self.b3("gates", "--only", "secrets", cwd=self.repo / "b")
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertNotIn(key, r.stdout)
+        self.assertEqual(json.loads(r.stdout)["results"][0]["detail"].splitlines(),
+                         ["bad:2: aws-access-key", "new:2: aws-access-key", "new:3: assigned-secret",
+                          'é "x"\\nfile:1: aws-access-key', 'é "x"\\nfile (staged):1: aws-access-key'])
+        self.write_test((key + "\n") * 52, "new")
+        self.assertEqual(b3.secret_hits(self.repo).splitlines()[-1], "and 5 more")
+
+    def test_replaced_parent_and_index_only_secret(self):
+        key = "AKIA" + "A" * 16
+        for name in ("plain", "linked"):
+            (self.repo / name).mkdir()
+            self.write_test("old", name + "/f")
+            self.git("add", name)
+            (self.repo / name / "f").unlink()
+            (self.repo / name).rmdir()
+        self.write_test("replacement", "plain")
+        (self.tmp / "f").write_text(key)
+        (self.repo / "linked").symlink_to(self.tmp)
+        self.write_test(key, "staged")
+        self.git("add", "staged")
+        self.write_test("clean", "staged")
+        self.assertIn("staged (staged)", b3.secret_hits(self.repo))
+        (self.repo / "staged").unlink()
+        self.assertIn("staged (staged)", b3.secret_hits(self.repo))
+        with mock.patch.object(b3, "status_paths", return_value=[("UD", "plain", None)]):
+            self.write_test(key, "plain")
+            self.assertIn("plain:1:", b3.secret_hits(self.repo))
+
+    def test_secret_scan_errors(self):
+        r = self.b3("gates", "--only", "secrets", cwd=self.tmp)
+        self.assertEqual(json.loads(r.stdout)["results"][0]["status"], "fail")
+        with mock.patch.object(b3, "git_paths", side_effect=RuntimeError("status failed")), mock.patch("builtins.print") as emit:
+            self.assertEqual(b3.cmd_gates(mock.Mock(workdir=str(self.repo), only="secrets")), 1)
+            self.assertIn("status failed", json.loads(emit.call_args.args[0])["results"][0]["detail"])
+        with mock.patch.object(b3, "open_file", side_effect=FileNotFoundError):
+            self.write_test("x", "new")
+            self.assertEqual(b3.secret_hits(self.repo), "")
+        with mock.patch.object(b3, "open_file", side_effect=PermissionError("unreadable")), \
+                mock.patch("builtins.print") as emit:
+            self.assertEqual(b3.cmd_gates(mock.Mock(workdir=str(self.repo), only="secrets")), 1)
+            self.assertIn("unreadable", json.loads(emit.call_args.args[0])["results"][0]["detail"])
+
+    def test_all_suites_and_make(self):
+        self.write_test('{"scripts":{"test":"true"}}', "package.json")
+        self.write_test("", "pyproject.toml")
+        self.write_test("test:\n\tfalse\n", "Makefile")
+        args = mock.Mock(test_cmd=None)
+        with mock.patch.object(b3, "run_command", return_value=(0, "1 passed")) as run:
+            result = b3.tests_gate(args, str(self.repo))
+            self.assertEqual((result["status"], result["command"]), ("pass", "npm test --silent"))
+            self.assertIn("test_cmd", result["note"])
+            self.write_test("", "go.mod")
+            self.write_test("", "Cargo.toml")
+            self.write_test(self.UNITTEST.format(False))
+            run.reset_mock()
+            run.side_effect = [(0, "1 passed"), (1, "broken"), (0, "no output"), (0, "running 0 tests")]
+            result = b3.tests_gate(args, str(self.repo))
+            self.assertEqual(result["status"], "fail")
+            self.assertEqual(run.call_count, 4)
+            for value in ("npm", "Python", "broken", "go test ./...", "cargo test", "skipped"):
+                self.assertIn(value, result["detail"])
+            self.assertIn("Go", result["note"])
+            run.side_effect = [(0, "1 passed")] * 3 + [(0, "running 0 tests")]
+            self.assertEqual(b3.tests_gate(args, str(self.repo))["status"], "skipped")
+            run.side_effect = [(0, "1 passed"), (127, "missing"), (0, "1 passed"), (0, "1 passed")]
+            result = b3.tests_gate(args, str(self.repo))
+            self.assertEqual(result["status"], "skipped")
+            self.assertIn("missing", result["detail"])
+            run.side_effect = None
+            with mock.patch.object(b3, "python_test_cmd", return_value=(None, "pytest unavailable")):
+                result = b3.tests_gate(args, str(self.repo))
+                self.assertEqual(result["status"], "skipped")
+                self.assertIn("pytest unavailable", result["detail"])
+            self.assertEqual(b3.tests_gate(args, str(self.repo))["status"], "pass")
+            self.write_test('{"test_cmd":"config"}', ".3brains.json")
+            self.assertEqual(b3.tests_gate(args, str(self.repo))["command"], "config")
+            args.test_cmd = "override"
+            self.assertEqual(b3.tests_gate(args, str(self.repo))["command"], "override")
+
+    def test_make_and_python_detection(self):
+        self.write_test("", "pyproject.toml")
+        with mock.patch.object(b3, "_has_module", return_value=True), mock.patch.object(b3, "run_command", return_value=(0, "1 passed")):
+            args = mock.Mock(test_cmd=None)
+            self.assertIn("pytest", b3.tests_gate(args, str(self.repo))["command"])
+            make = self.repo / "Makefile"
+            make.mkdir()
+            self.assertIn("pytest", b3.tests_gate(args, str(self.repo))["command"])
+            make.rmdir()
+            make.write_bytes(b"# \xff\ntest:\n\ttrue\n")
+            self.assertEqual(b3.tests_gate(args, str(self.repo))["command"], "make test")
+            self.write_test("", "pytest.ini")
+            self.assertIn("pytest", b3.tests_gate(args, str(self.repo))["command"])
+
     def test_secret_gate(self):
         (self.repo / "a" / "leak.py").write_text('API_KEY = "AKIA' 'ABCDEFGHIJKLMNOP"\n')
         r = self.b3("gates", "--only", "secrets")

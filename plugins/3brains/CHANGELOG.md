@@ -1,7 +1,14 @@
 # Changelog
 
-## [Unreleased]
+## [0.4.1] - 2026-12-26
 
+To check when upgrading: with the guard on, `find . -type f -exec sed -i ...` must now leave out `.3brains` as well as `.git`, and `patch`, `mkdir`, `git apply`, `gzip` and `gunzip` cannot write outside the allowed folders.
+
+- Agent runs: Report timeouts with the time limit and retry advice, and record `timed_out` in the run log.
+- Guard: Accept blank arguments in reading commands, such as `tr 'x' ' '` and `cut -d ' '`.
+- Guard: Block unfiltered `find -exec` writes that can reach protected `.3brains` state and suggest the exclusion.
+- Guard: Check write destinations for `patch`, `mkdir`, `git apply`, `gzip` and `gunzip`, including through `xargs`.
+- Guard: Follow folder changes and variable assignments in literal `eval` commands when checking later writes.
 - Track task size, agent usage including retries, gate results, reviews and user outcomes. `b3 runlog cost` reports measured and estimated costs per agent and accepted change.
 
 ## [0.4.0] - 2026-12-26

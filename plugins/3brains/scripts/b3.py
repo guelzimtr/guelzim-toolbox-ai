@@ -34,7 +34,7 @@ except ImportError:
     fcntl = None
 
 UTC = dt.timezone.utc
-VERSION = "0.4.0"
+VERSION = "0.4.1"
 
 EXIT_OK, EXIT_REFUSED, EXIT_LIMIT, EXIT_TRANSIENT, EXIT_ERROR, EXIT_SCOPE, EXIT_CONFLICT, EXIT_PERMISSION, EXIT_INCOMPLETE = 0, 3, 10, 11, 12, 13, 14, 15, 16
 
@@ -1230,7 +1230,7 @@ def run_checked(a, run_id, cleanup):
         entry.update(input_chars=len(brief_text), output_chars=entry.get("output_chars", 0) + len(out),
                      attempts=entry.get("attempts", 0) + 1, tokens=entry.get("tokens", 0) + tokens,
                      tokens_source="estimated" if entry.get("tokens_source") == "estimated" else source,
-                     limit_hit=False, duration_s=round(time.monotonic() - started, 1))
+                     limit_hit=False, timed_out=False, duration_s=round(time.monotonic() - started, 1))
 
     def record_run():
         if "attempts" in entry:
@@ -1271,6 +1271,9 @@ def run_checked(a, run_id, cleanup):
             break
         time.sleep(retry_delay)
     code, out, err, timed_out = last
+    entry["timed_out"] = timed_out
+    if timed_out:
+        notes.append(("NOTE", f"timed out after {timeout}s; raise --timeout or narrow the brief"))
     dur = round(time.monotonic() - started, 1)
     denied = permission_line(err)
     incomplete = agent == "agy" and (is_preamble_only(out) or is_plan_pointer(out))

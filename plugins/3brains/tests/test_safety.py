@@ -1128,6 +1128,17 @@ class TestGuardTables(Base):
                    ["mkdir -p a && cd a && cd .. && touch x", 'cd "$X" && cd .. && ls'])
 
     def test_unfiltered_find_reaches_git(self):
+        self.table({"-not -path '*/.3brains/*'": [
+                    "find . -type f -not -path './.git/*' -exec sed -i s/a/b/ {} +",
+                    "find . -path ./.git -prune -o -type f -exec sed -i s/a/b/ {} +",
+                    "find . -type f -not -path '*/.git/*' -exec sed -i s/a/b/ {} +",
+                    "find . -type f -not -path '*.git*' -exec sed -i s/a/b/ {} +",
+                    "find . -type f -not -path '*.git/*' -exec sed -i s/a/b/ {} +",
+                    "find . -type f -not -regex '.*/\\.git/.*' -exec sed -i s/a/b/ {} +",
+                    "find . -name .git -prune -o -type f -exec sed -i s/a/b/ {} +",
+                    "find . -type f -not -path './.git/*' -execdir sed -i s/a/b/ {} +",
+                    "find . -type f -not -path './.git/*' -not -name .3brains -exec chmod 600 {} +",
+                    "find . -path ./.git -prune -o -not -name .3brains -type f -exec sed -i s/a/b/ {} +"]})
         self.table({"protected path": ["find . -type f -exec sed -i s/a/b/ {} +", "find . -type f -exec chmod 600 {} +",
                                        "find . -type f -exec sed -i 's/api.github.com/x.test/g' {} +",
                                        "find . -type f -exec sed -i 's#old/app.git#new/app.git#g' {} +",
@@ -1137,15 +1148,32 @@ class TestGuardTables(Base):
                                        "find . -type f -not -path ./.git -exec sed -i s/a/b/ {} +"],
                     "blocked deletion": ["find . -name '*.*' -delete", "find . -regex '.+' -delete", "find . -name '\\.*' -delete"]},
                    ["find a -type f -exec sed -i s/a/b/ {} +", "find . -type f -exec grep -l x {} +",
-                    "find . -type f -not -path './.git/*' -exec sed -i s/a/b/ {} +",
-                    "find . -path ./.git -prune -o -type f -exec sed -i s/a/b/ {} +",
-                    "find . -type f -not -path '*/.git/*' -exec sed -i s/a/b/ {} +",
-                    "find . -type f -not -path '*.git*' -exec sed -i s/a/b/ {} +",
-                    "find . -type f -not -path '*.git/*' -exec sed -i s/a/b/ {} +",
-                    "find . -type f -not -regex '.*/\\.git/.*' -exec sed -i s/a/b/ {} +",
-                    "find . -name .git -prune -o -type f -exec sed -i s/a/b/ {} +",
+                    "find . -type f -not -path './.git/*' -not -path './.3brains/*' -exec sed -i s/a/b/ {} +",
+                    "find . -path ./.git -prune -o -path ./.3brains -prune -o -type f -exec sed -i s/a/b/ {} +",
+                    r"find . \( -name .git -o -name .3brains \) -prune -o -type f -exec sed -i s/a/b/ {} +",
+                    "find . -name '*.py' -exec sed -i s/a/b/ {} +",
+                    "find . -maxdepth 0 -exec chmod 600 {} +",
                     "find . -maxdepth 1 -type f -exec sed -i s/a/b/ {} +",
                     "find . -name '*~' -delete", "find . -name '._*' -delete"])
+
+    def test_find_state_below_start(self):
+        cmd = "find a -type f -exec chmod 600 {} +"
+        state = self.repo / "a/.3brains"
+        state.mkdir()
+        (state / "notes").touch()
+        self.table({}, [cmd])
+        (state / ".lock").touch()
+        self.table({self.WRITE: [cmd]})
+        cfg = self.repo / ".3brains/guard.json"
+        data = json.loads(cfg.read_text())
+        nested = self.repo / "a/sub"
+        nested.mkdir()
+        state.rename(nested / ".3brains")
+        data["write_roots"].append(str(nested))
+        cfg.write_text(json.dumps(data))
+        self.table({self.WRITE: [cmd]})
+        (self.repo / "b/.3brains").symlink_to(state)
+        self.table({self.WRITE: ["find b -type f -exec chmod 600 {} +"]})
 
     def test_perl_modules_are_not_in_place_edits(self):
         self.table({"outside": ["perl -pi -e s/a/b/ /etc/x"]},
@@ -1348,6 +1376,65 @@ class TestGuardTables(Base):
         self.table({self.BRANCH: ["git checkout -B main", "git checkout -qB main origin/main", "git switch -C main", "git worktree add -B main ../x"]},
                    ["git checkout -b new", "git checkout -qb new", "git switch -c new", "git worktree add -b new ../x"])
 
+    def test_find_exclusions_fit_the_start(self):
+        edit = " -type f -exec sed -i s/a/b/ {} +"
+        both = " -not -path '%s/.git/*' -not -path '%s/.3brains/*'"
+        root = str(self.repo)
+        prune = " -not \\( -path ./.git -prune \\) -not \\( -path ./.3brains -prune \\)"
+        self.table({self.WRITE: ["find $PWD" + both % (".", ".") + edit, "cd a && find .." + both % (".", ".") + edit,
+                                 "find $PWD -path ./.git -prune -o -path ./.3brains -prune -o" + edit,
+                                 "find . -path './*'" + edit, "find . -path '*/.*'" + edit, "find ." + edit + both % (".", "."),
+                                 "find ." + both % (".", ".") + " -name x -o" + edit,
+                                 "find . -type f" + prune + edit[8:], "find . \\( -type f \\)" + prune + edit[8:],
+                                 "find . -not -type d" + prune + edit, "find . -size +9k" + prune + edit,
+                                 "find . -mindepth 2" + prune + edit, "find . -name '.*' -type f -prune -o" + edit,
+                                 "find $PWD -path './.git/*' -prune -o -path './.3brains/*' -prune -o" + edit]},
+                   ["find " + start + both % (glob, glob) + edit for start, glob in
+                    ((".", "."), (".", "*"), ("./", "."), ("$PWD", "*"), ('"$PWD"', "*"), (root, root), ("../" + self.repo.name, "*"))] +
+                   ["find . -path '%s/.git/*' -prune -o -path '%s/.3brains/*' -prune -o" % (glob, glob) + edit for glob in ".*"] +
+                   ["find . -type d" + prune + " -o" + edit, "find . -maxdepth 3" + prune + edit, "find . \\( -type d -o -type l \\)" + prune + " -o" + edit,
+                    "find . -not -regex '^\\./\\.git/.*' -not -regex '^\\./\\.3brains/.*$'" + edit,
+                    "find . -not -ipath './.GIT/*' -not -ipath './.3BRAINS/*'" + edit,
+                    "cd a && find .." + both % ("*", "*") + edit, "cd a && find .." + both % ("..", "..") + edit,
+                    "find . -not \\( -path ./.git -prune \\) -not \\( -path ./.3brains -prune \\)" + edit,
+                    "find . -not \\( -path './.git/*' -o -path './.3brains/*' \\)" + edit, "find . -not -path '*/.*'" + edit,
+                    "find $PWD \\( -name .git -o -name .3brains \\) -prune -o" + edit])
+        locked = self.repo / "locked"
+        locked.mkdir()
+        locked.chmod(0)
+        self.addCleanup(locked.chmod, 0o700)
+        self.table({}, ["find locked -type f -exec grep -l x {} +"])
+
+    def test_blank_arguments(self):
+        self.table({"missing or invalid file path": ["touch ''", "touch ' '", "echo x > ''", "rm ' '"],
+                    self.READ: ["tr x ' ' < .env", "cut -d ' ' -f1 .env", "sort -t ' ' .env"]},
+                   ["cat a | tr 'x' ' '", "cut -d ' ' -f1 a.txt", "sort -t ' ' a.txt", "paste -sd ' ' a.txt", "column -t -s ' ' a.txt",
+                    "tr -d '\\n ' < a.txt", "tr ' ' '\t' < a.txt", 'diff a.txt ""', "grep '' a.txt", "cat a.txt | tr '\n' ' '"])
+        for tool in ("Read", "Write", "Edit"):
+            for path in ("", " "):
+                self.assertEqual(self.hook(tool, {"file_path": path}).returncode, 2, (tool, path))
+        (self.repo / " ").symlink_to(self.repo / ".env")
+        self.table({self.READ: ["cat ' '"]})
+
+    def test_eval_state(self):
+        self.table({self.OUTSIDE: ["eval 'cd /etc' && touch x", "eval 'cd /etc'; rm -f hosts", "eval cd /etc && touch x",
+                                   """eval "eval 'cd /etc'" && touch x""", "eval 'pushd /etc' && touch x",
+                                   'eval "F=/etc/x"; touch "$F"', "(eval 'cd /etc' && touch x)",
+                                   "cd /etc; eval 'cd src'; cd -; touch x", "pushd /etc; pushd /tmp; eval 'popd'; touch x",
+                                   """D=/etc; eval 'cd "$D"'; touch x""", "command eval 'cd /etc' && touch x",
+                                   "builtin eval 'cd /etc'; touch x", "IFS=, eval 'cd /etc'; touch x", "time eval 'cd /etc'; touch x"],
+                    self.UNKNOWN: ["false || eval 'cd /etc'; touch x", "if true; then eval 'cd /etc'; fi; touch x",
+                                   "for i in a; do eval 'cd src'; done; touch x", "while true; do eval 'cd src'; done; touch x",
+                                   "case x in x) eval 'cd src';; esac; touch x", 'false || eval "F=a/x"; touch "$F"',
+                                   'eval true; touch "${B3_UNSET:-a/x}"',
+                                   "cat | eval 'cd src'; touch x", 'cat | eval "F=a/x"; touch "$F"',
+                                   """eval "echo '"; touch x"""]},
+                   ['eval "$(ssh-agent -s)"', 'eval "$(ssh-agent -s)" && touch x', 'eval "$CMD"; touch x',
+                    "eval 'cd src' && ls", "eval 'cd src' && touch x", "(eval 'cd /etc'); touch x",
+                    "eval 'cd /etc' | cat; touch x", "eval 'cd /etc' |& cat; touch x", "eval 'cd /etc' & touch x", "env eval 'cd /etc'; touch x",
+                    "eval 'echo $HOME' && touch x", "source .venv/bin/activate && touch x", ". activate && touch x",
+                    'eval "X=a/x"; touch "$X"', "eval 'pushd src'; popd; touch x"])
+
     def test_previous_folder_and_stack(self):
         self.table({self.UNKNOWN: ["cd - && touch x", "popd; touch x", "pushd; touch x", "pushd +1; touch x", "(cd src; cd a); cd -; touch x"],
                     self.ROOT: ["pushd build; popd; rm -r .", "cd build; cd -; rm -r ."],
@@ -1356,6 +1443,28 @@ class TestGuardTables(Base):
                    ["cd src && cd - && touch x", "pushd build; popd; ls", "pushd build && touch x; popd; touch y", "cd - && ls",
                     "pushd build; (popd; ls); popd; touch x", 'cd build && cd "$OLDPWD" && touch x', "cd -- src; touch x",
                     "cd - ; touch /tmp/x", "pushd src; pushd; touch x"])
+
+    def test_patch_and_directory_writes(self):
+        self.table({self.OUTSIDE: ["patch -p1 -d /etc < f", "patch -p1 --directory=/etc < f", "patch -o /etc/x a/x.txt < f",
+                                   "patch -r /etc/r < f", 'mkdir -p /etc/"$APP"', 'cd /etc && mkdir -p "$SUB"', "cd /etc && patch -p1 < f", "patch -fiCheck /etc/x",
+                                   "patch -d src -o ../../../../etc/x a/x.txt", "mkdir -p /etc/x",
+                                   "git -C /etc apply p.patch", "git apply --directory=/etc p.patch",
+                                   "git -C /etc apply --stat --apply p.patch"],
+                    self.READ: ["patch .env < f", "patch -d src ../.env", "patch -p1 --reject-file=.env"],
+                    self.WRITE: ['mkdir -p .git/"$BRANCH"', 'mkdir -p "$NOWHERE/.3brains"', 'mkdir -p .3brains/../../"$NAME"', "mkdir .git/x", "mkdir .3brains/../../x", "patch .git/config < f"],
+                    self.UNKNOWN: ["cd - && mkdir -p sub", "cd - && mkdir -p .git/x", 'mkdir -p "$NOWHERE" && touch "$NOWHERE/x"', "ls | xargs patch -p1", "ls | xargs mkdir", "ls | xargs git apply"]},
+                   ["patch -p1 < fix.patch", "patch -p1 -i fix.patch", "patch -p1 -d src < f", "patch --dry-run -d /etc < f",
+                    "patch a/x.txt /tmp/fix.patch", "patch -r - -p1 < f", "patch -C -d /etc", "patch --check -d /etc",
+                    "mkdir -p a/b/c", "mkdir -p src/credentials", "mkdir -m 700 a/k", "mkdir -p /tmp/work",
+                    'mkdir -p "$(dirname build/x)"', 'for d in a b; do mkdir -p "$d"; done', 'mkdir -p "$NOWHERE"', 'mkdir -p /tmp/"$SUB"', 'mkdir -p "build/$NAME/x"', 'cd src && mkdir -p "$NAME"',
+                    "git apply p.patch", "git apply --check p.patch", "git apply --stat /tmp/p.patch",
+                    "git -C /etc apply --numstat p.patch", "git -C /etc apply --summary p.patch"])
+
+    def test_compression_writes(self):
+        self.table({self.OUTSIDE: ["gzip /etc/x", "gunzip /etc/x.gz", "gzip -Sct /etc/x", "gunzip --suffix=.gz /etc/x.gz"],
+                    self.UNKNOWN: ["ls | xargs gzip", "ls | xargs gunzip"]},
+                   ["gzip a/x.txt", "gzip -c /var/log/app.log", "gunzip -t /var/log/x.gz", "gzip --stdout /etc/x",
+                    "gunzip --to-stdout /etc/x.gz", "gzip --test /etc/x.gz", "gunzip -l /etc/x.gz", "gzip --list /etc/x.gz"])
 
     def test_xargs_targets(self):
         self.table({self.UNKNOWN: ["find /etc -type f | xargs rm -f", "echo /etc/x | xargs -I{} rm -f {}", "ls | xargs -0 -n1 rm", "ls | xargs -i rm {}",
@@ -1377,7 +1486,8 @@ class TestGuardTables(Base):
     def test_archive_folders(self):
         self.table({self.READ: ["tar -C ~/.ssh -cf x.tar .", "tar cf x.tar -C ~/.aws credentials", "tar -czf x.tgz --directory ~/.gnupg ."],
                     self.OUTSIDE: ["tar -xf x.tar -C /etc", "tar xCf /etc x.tar", "cd /etc; tar xf x.tar", "cd /etc && unzip x.zip", "tar -czf /etc/x.tgz src",
-                                   "tar czf /etc/x.tgz src", "tar --extract --file x.tar --directory /etc"]},
+                                   "tar czf /etc/x.tgz src", "tar --extract --file x.tar --directory /etc",
+                                   "timeout 60 tar -I gzip -cf /etc/x.tgz src", "timeout 60 unzip -d /etc x.zip -x gzip"]},
                    ["tar -C src -cf x.tar .", "tar xf x.tar", "tar -tf x.tar", "cd /etc; tar tf x.tar", "cd /etc; unzip -l x.zip", "tar czf - src",
                     "tar -xOf x.tar a", "tar -C /usr -cf x.tar share", "unzip x.zip"])
 

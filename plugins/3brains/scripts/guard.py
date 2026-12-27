@@ -114,9 +114,9 @@ def secret_name(name):
             or bool(re.fullmatch(r"credentials(?:\.(?:json|ya?ml|toml|ini|xml|csv|txt|dat|db|conf|env|properties))?", name)))
 
 
-def protected(path):
+def protected(path, mkdir=False):
     return (any(part in SECRET_DIRS for part in path.parts)
-            or secret_name(path.name)
+            or (secret_name(path.name) and not (mkdir and path.name.lower() == "credentials"))
             or path.name in (".3brains", ".3brains.json")
             or (path.parent.name == ".3brains" and path.name in STATE_FILES))
 
@@ -192,11 +192,11 @@ def distinctive(part):
     return bool(re.search(r"(?:^|/)\.[a-z0-9]|cred|id_|\.(?:env|npmrc|pypirc)\b|\.(?:key|pem|p12|pfx)$", part.lower()))
 
 
-def sensitive(path, write, magic=True):
+def sensitive(path, write, magic=True, mkdir=False):
     dirs = SECRET_DIRS if write else SECRET_DIRS - {".git"}
-    if any(part in dirs for part in path.parts) or (write and protected(path)):
+    if any(part in dirs for part in path.parts) or (write and protected(path, mkdir)):
         return True
-    if secret_name(path.name) and (write or path.name.lower() != "credentials" or not path.is_dir()):
+    if secret_name(path.name) and not mkdir and (write or path.name.lower() != "credentials" or not path.is_dir()):
         return True
     if not magic:
         return False
@@ -219,12 +219,16 @@ def sensitive(path, write, magic=True):
     return any(fnmatch.fnmatchcase(n, path.name.lower()) for n in names)
 
 
-def check_path(raw, cwd, cfg, bash=False, read=False, deleting=False):
-    if not isinstance(raw, str) or not raw.strip():
+def check_path(raw, cwd, cfg, bash=False, read=False, deleting=False, mkdir=False):
+    if bash and read and raw == "":
+        return None  # an empty argument names no file
+    if not isinstance(raw, str) or not (raw.strip() or bash and read):  # a blank one, as in tr x ' ', is checked like any name
         return "missing or invalid file path"
     if bash and not read and (any(c in raw for c in "$\x60") or
                               (not os.path.isabs(raw) and "$" in str(cwd))):
-        return UNKNOWN
+        # An empty folder destroys nothing, so mkdir may have an unknown part. The known parts are still checked.
+        if not mkdir or STDIN in raw or (not os.path.isabs(raw) and "$" in str(cwd)):
+            return UNKNOWN
     if read and isinstance(raw, Quoted):
         if not glob.has_magic(raw.mask) and not re.search(r"\{[^{}]*,", raw.mask):
             return check_literal(raw.replace(LITERAL, "$"), cwd, cfg, bash, read, deleting, False)
@@ -234,16 +238,18 @@ def check_path(raw, cwd, cfg, bash=False, read=False, deleting=False):
         if denied:
             return denied
     for value in expand_patterns(raw, cwd, read):
-        denied = check_literal(value, cwd, cfg, bash, read, deleting)
+        denied = check_literal(value, cwd, cfg, bash, read, deleting, mkdir=mkdir)
         if denied:
             return denied
 
 
-def check_literal(raw, cwd, cfg, bash, read, deleting, magic=True):
+def check_literal(raw, cwd, cfg, bash, read, deleting, magic=True, mkdir=False):
     joined = os.path.join(cwd, os.path.expanduser(raw))
+    if mkdir and ".3brains" in Path(joined).parts and ".." in Path(joined).parts:
+        return f"blocked write to protected path {joined}"
     path = Path(os.path.abspath(joined))
     real = Path(os.path.realpath(joined))
-    if sensitive(path, not read, magic) or sensitive(real, not read, magic):
+    if sensitive(path, not read, magic, mkdir) or sensitive(real, not read, magic, mkdir):
         if read:
             return f"blocked read of protected path {path}"
         return f"blocked write to protected path {path}"
@@ -522,7 +528,7 @@ WRAPPER_VALUES = {
     "env": {"-u", "--unset", "-C", "--chdir"},
     "sudo": {"-u", "--user", "-g", "--group", "-h", "--host", "-p", "--prompt", "-D", "--chdir",
              "-C", "--close-from", "-R", "--chroot", "-T", "--command-timeout"},
-    "doas": {"-u", "-C"}, "command": set(), "exec": {"-a"}, "nohup": set(), "time": {"-o", "--output", "-f", "--format"},
+    "doas": {"-u", "-C"}, "command": set(), "builtin": set(), "exec": {"-a"}, "nohup": set(), "time": {"-o", "--output", "-f", "--format"},
 }
 # Prefix commands: (options taking a value, other options, arguments before the command)
 PREFIXES = {
@@ -555,7 +561,7 @@ RUNNERS = {"uv", "poetry"}  # these start a command only through their "run" sub
 GUARDED = (SHELLS | set(PREFIXES) | set(WRAPPER_VALUES) |
            {"git", "gh", "kubectl", "helm", "terraform", "docker", "npm", "pnpm", "yarn", "twine", "cargo",
             "ansible-playbook", "systemctl", "curl", "wget", "eval", "find", "echo", "printf", "cd",
-            "tee", "cp", "mv", "ln", "install", "rm", "unlink", "truncate", "touch", "dd", "sed", "npx", "pnpx", "bunx", "scp", "rsync", "chmod", "chown", "perl"})
+            "patch", "mkdir", "gzip", "gunzip", "tar", "unzip", "tee", "cp", "mv", "ln", "install", "rm", "unlink", "truncate", "touch", "dd", "sed", "npx", "pnpx", "bunx", "scp", "rsync", "chmod", "chown", "perl"})
 
 
 def prefix_options(args, valued, flags):
@@ -917,13 +923,36 @@ def arrivals(dest, sources, cwd):
 
 
 def write_targets(name, args, cwd):
+    if name == "mkdir":
+        return [v for k, v in split_options(args, "m", {"--mode"}) if not k]
+    if name in ("gzip", "gunzip"):
+        opts = list(split_options(args, "S", {"--suffix"}))
+        if any(k in ("-c", "--stdout", "--to-stdout", "-t", "--test", "-l", "--list") for k, v in opts):
+            return []
+        return [v for k, v in opts if not k]
+    if name == "patch":
+        opts = list(split_options(args, "dorBDFgipVxYz", {"--directory", "--output", "--reject-file", "--input",
+                            "--prefix", "--ifdef", "--fuzz", "--get", "--strip", "--version-control", "--debug",
+                            "--basename-prefix", "--suffix", "--quoting-style", "--read-only"}))
+        if any(k in ("--dry-run", "-C", "--check") for k, v in opts):
+            return []
+        dirs = [v for k, v in opts if k in ("-d", "--directory")]
+        original = next((v for k, v in opts if not k), ".")
+        files = [v for k, v in opts if k in ("-o", "--output", "-r", "--reject-file") and v != "-"]
+        return dirs + [os.path.join(dirs[-1], v) for v in files + [original]] if dirs else files + [original]
     if name == "git":
         cmd, where = git_command(args, cwd)
+        if cmd and cmd[0] == "apply":
+            opts = list(split_options(cmd[1:], "pC", {"--directory", "--include", "--exclude", "--whitespace", "--build-fake-ancestor"}))
+            flags = {k for k, v in opts}
+            if "--apply" not in flags and flags & {"--check", "--stat", "--numstat", "--summary"}:
+                return []
+            return [where] + [os.path.join(where, v) for k, v in opts if k == "--directory"]
         if cmd and cmd[0] in ("diff", "log", "show"):
             return [os.path.join(where, a.partition("=")[2] or following)
                     for a, following in zip(cmd, cmd[1:] + ["$"]) if a.partition("=")[0] == "--output"]
         if cmd and cmd[0] == "rm" and short_flag(cmd, "r") and "--cached" not in cmd:
-            return [os.path.join(where, p) for p in operands(cmd[1:])]
+            return [Removed(os.path.join(where, p)) for p in operands(cmd[1:])]
     if name == "tar":
         args = tar_options(args)
         if tar_extracts(args):
@@ -1055,15 +1084,17 @@ def fallback(cmd, cfg):
     return None
 
 
-def check_shell(cmd, cwd, cfg, depth=0):
+def check_shell(cmd, cwd, cfg, depth=0, state=None):
     global remaining
     if not depth:
         remaining = 4096
     if depth > MAX_DEPTH:
         return "command nesting too deep"
     try:
-        return parse_shell(cmd, cwd, cfg, depth)
+        return parse_shell(cmd, cwd, cfg, depth, state)
     except ParseError:
+        if state is not None:
+            state["cwd"] = "$UNKNOWN"
         return fallback(cmd, cfg)
     except Denied as e:
         return str(e)
@@ -1330,51 +1361,69 @@ FIND_VALUES = set("""-amin -anewer -atime -cmin -cnewer -ctime -fstype -gid -gro
 
 
 def find_expression(args):
-    """Return the starting paths and [(action, its arguments, patterns that limit it)].
+    """Return the starting paths and [(action, its arguments, patterns that limit it, pruned patterns, excluded patterns)].
 
-    Only patterns that must match before the action count: not negated ones, nor those of another -o branch.
+    Only patterns that must match before the action count as limits: not negated ones, nor those of another -o branch.
     """
     args = list(args)
     while args and (args[0] in ("-L", "-H", "-P", "-D") or args[0].startswith("-O")):
         args = args[2 if args[0] == "-D" else 1:]
     count = next((i for i, a in enumerate(args) if a.startswith("-") or a in ("!", "(", ")", ",")), len(args))
     starts, actions = args[:count] or ["."], []
-    # per open group: patterns required outside, patterns of finished branches, current branch, whether it is negated
-    frames, negated = [([], [], [], False)], False
+    # per open group: patterns required outside, patterns of finished branches, current branch, whether it is negated,
+    # and whether a folder can pass the conditions [outside, in the current branch, in a finished branch]
+    frames, negated = [([], [], [], False, [True, True, False])], False
+    pruned, excluded = set(), set()
     it = iter(args[count:])
     for arg in it:
-        outer, done, branch, _ = frames[-1]
+        outer, done, branch, _, folders = frames[-1]
         if arg in ("!", "-not"):
             negated = not negated
             continue
         if arg in ("-o", "-or", ","):
             done.append(list(branch))
             branch.clear()
+            folders[1:] = folders[0], folders[1] or folders[2]
+            if len(frames) == 1:
+                excluded.clear()
         elif arg == "(":
-            frames.append((outer + branch, [], [], negated))
+            frames.append((outer + branch, [], [], negated, [folders[1], folders[1], False]))
         elif arg == ")" and len(frames) > 1:
-            _, done, branch, group_negated = frames.pop()
+            _, done, branch, group_negated, inner = frames.pop()
+            if not group_negated:
+                frames[-1][4][1] = inner[1] or inner[2]
             if not group_negated and all(done + [branch]):  # every alternative has its own pattern
                 frames[-1][2].extend(p for alternative in done + [branch] for p in alternative)
         elif arg in FIND_PATTERNS or arg == "-empty":
             pattern = (arg, next(it, "") if arg != "-empty" else "")
             if not negated:
                 branch.append(pattern)
+            if (negated + sum(frame[3] for frame in frames)) % 2:
+                excluded.add(pattern)
+            if arg == "-empty":
+                folders[1] = False
+        elif arg == "-prune":  # it works whenever a folder reaches it, also inside a negated group
+            if folders[1]:
+                pruned.update(outer + branch)
         elif arg in ("-exec", "-execdir", "-ok", "-okdir"):
             command = []
             for word in it:
                 if word == ";" or (word == "+" and command[-1:] == ["{}"]):
                     break
                 command.append(word)
-            actions.append((arg, command, outer + branch))
+            actions.append((arg, command, outer + branch, pruned.copy(), excluded.copy()))
         elif arg == "-delete":
-            actions.append((arg, [], outer + branch))
+            actions.append((arg, [], outer + branch, set(), set()))
         elif arg in ("-fprint", "-fprint0", "-fls", "-fprintf"):
-            actions.append((arg, [next(it, "$")], []))
+            actions.append((arg, [next(it, "$")], [], set(), set()))
             if arg == "-fprintf":
                 next(it, None)
         elif arg in FIND_VALUES or re.fullmatch(r"-newer[aBcm][aBcmt]", arg):
-            next(it, None)
+            value = next(it, "")
+            if arg == "-type":
+                folders[1] = folders[1] and ("d" in value.split(",")) != negated
+            elif arg not in ("-maxdepth", "-regextype", "-printf") and (arg, value) not in (("-mindepth", "0"), ("-mindepth", "1")):
+                folders[1] = False  # .git may fail this test, and then -prune does not run for it
         negated = False
     return starts, actions
 
@@ -1396,22 +1445,47 @@ def find_samples(start, patterns):
     return samples or [start], not samples
 
 
-def skips_git(args):
-    """True when a find pattern names .git, or the depth keeps find out of it. A positive .git pattern is refused before."""
+def find_pattern(kind, pattern):
+    """A find pattern as a glob. A regex is reduced to its literal text and wildcards."""
+    if "regex" in kind:
+        pattern = pattern.replace(LITERAL, "$").lstrip("^").rstrip("$").replace(".*", "*").replace("\\", "")
+    return pattern.lower() if kind.startswith("-i") else pattern
+
+
+def skips_folder(args, pruned, excluded, folder):
+    """True when find stays out of a folder, given as find would print it: relative to the starting path as typed."""
     pairs = list(zip(args, args[1:]))
     if ("-maxdepth", "0") in pairs or (("-maxdepth", "1") in pairs and ("-type", "f") in pairs):
         return True
-    # Without -prune, only a path pattern that covers the contents keeps find out.
-    return any(a in FIND_PATTERNS and re.search(r"(?:^|[/\\*])\.git(?:$|[/*])", b)
-               and ("-prune" in args or (a not in ("-name", "-iname") and re.search(r"\.git(?:/.*)?\*$", b)))
-               for a, b in pairs)
+
+    def matches(kind, pattern, path):
+        path = os.path.basename(path) if kind in ("-name", "-iname") else path
+        return fnmatch.fnmatchcase(path.lower() if kind.startswith("-i") else path, find_pattern(kind, pattern))
+    # A pruned folder is out. Otherwise the pattern must cover the contents, which only a path pattern can.
+    return (any(matches(kind, p, folder) for kind, p in pruned if kind != "-empty") or
+            any(matches(kind, p, folder + "/config") and matches(kind, p, folder + "/guard.json")
+                for kind, p in excluded | pruned if kind not in ("-name", "-iname", "-empty")))
+
+
+def find_states(start, cfg):
+    """The protected state below start: (its .3brains folder, a path in it) for start itself and each write root."""
+    for root in dict.fromkeys([start, *map(Path, cfg["write_roots"])]):
+        if root != start and start not in root.parents:
+            continue
+        state = root / ".3brains"
+        if os.path.islink(state):
+            yield state, state
+            continue
+        for name in STATE_FILES:
+            if os.path.lexists(state / name):
+                yield state, state / name
+                break
 
 
 def inspect_find(args, cwd, cfg, depth):
     starts, actions = find_expression(args)
-    for action, command, patterns in actions:
-        patterns = [(kind, p.replace(LITERAL, "$").replace(".*", "*").replace("\\", "") if "regex" in kind else p)
-                    for kind, p in patterns]
+    for action, command, patterns, pruned, excluded in actions:
+        patterns = [(kind, find_pattern(kind, p)) for kind, p in patterns]
         if any(kind != "-empty" and sensitive(Path(p.lower()), action == "-delete") for kind, p in patterns):
             return "blocked find action on protected path"
         if action.startswith("-f"):
@@ -1430,9 +1504,15 @@ def inspect_find(args, cwd, cfg, depth):
             if action in ("-execdir", "-okdir"):
                 where = os.path.join(cwd, os.path.expanduser(start))
                 samples = [os.path.join(cwd, os.path.expanduser(sample)) for sample in samples]
-            git = os.path.join(cwd, os.path.expanduser(start), ".git")
-            if everything and not skips_git(args) and os.path.lexists(git):
-                samples.append(os.path.join(git, "config"))  # a writing command would reach it
+            base = Path(os.path.abspath(os.path.join(cwd, os.path.expanduser(start))))
+            printed, states = os.path.expanduser(start), []
+            if everything:  # a writing command would reach these
+                git = base / ".git"
+                if os.path.lexists(git) and not skips_folder(args, pruned, excluded, os.path.join(printed, ".git")):
+                    samples.append(str(git / "config"))
+                states = [str(sample) for folder, sample in find_states(base, cfg)
+                          if not skips_folder(args, pruned, excluded, os.path.join(printed, os.path.relpath(folder, base)))]
+                samples.extend(states)
             for sample in samples:
                 spend()
                 nested, folder = strip_wrappers([word.replace("{}", sample) for word in command], where)
@@ -1440,11 +1520,13 @@ def inspect_find(args, cwd, cfg, depth):
                     nested = ["rm", "-r", *nested[1:]]  # it reaches every file below, as -delete does
                 denied = inspect_words(nested, folder, cfg, depth + 1)
                 if denied:
+                    if sample in states and denied.startswith("blocked write to protected path"):
+                        return denied + ". Add -not -path '*/.3brains/*' before the action."
                     return denied
     return None
 
 
-def inspect_words(words, cwd, cfg, depth):
+def inspect_words(words, cwd, cfg, depth, state=None):
     if not words:
         return None
     if depth > MAX_DEPTH:
@@ -1460,7 +1542,7 @@ def inspect_words(words, cwd, cfg, depth):
         scripts = [" ".join(args[1:] if args[:1] == ["--"] else args)] if name == "eval" else [
             shell_operand(args)]
         for script in scripts:
-            denied = check_shell(script.replace(LITERAL, "$"), cwd, cfg, depth + 1)
+            denied = check_shell(script.replace(LITERAL, "$"), cwd, cfg, depth + 1, state if name == "eval" else None)
             if denied:
                 return denied
     elif name == "find":
@@ -1519,10 +1601,12 @@ def inspect_words(words, cwd, cfg, depth):
             return "blocked file upload"
         targets.extend(downloads(name, args))
     deleting = name == "rm" and (short_flag(args, "r") or short_flag(args, "R") or "--recursive" in args)
-    if (name == "rsync" and any(a.startswith("--del") for a in args)) or name == "git":
+    if name == "rsync" and any(a.startswith("--del") for a in args):
         deleting = True
+    if targets and name in ("patch", "git") and any(STDIN in a for a in args):
+        return UNKNOWN
     for target in targets:
-        denied = check_path(target, cwd, cfg, bash=True, deleting=deleting or isinstance(target, Removed))
+        denied = check_path(target, cwd, cfg, bash=True, deleting=deleting or isinstance(target, Removed), mkdir=name == "mkdir")
         if denied:
             return denied
     return None
@@ -1563,10 +1647,12 @@ def temporary(match, cwd):
     return os.path.join(cwd, *folder[-1:], template[0])
 
 
-def parse_shell(cmd, cwd, cfg, depth):
-    variables, saved_vars = dict(os.environ), []
-    hidden = False  # whether a command may have set variables unseen, so that a ${NAME:-default} is unsure
-    previous, stack = None, []  # for "cd -" and popd; None and an empty stack mean unknown
+def parse_shell(cmd, cwd, cfg, depth, state=None):
+    if state is None:
+        state = dict(cwd=cwd, previous=None, stack=[], variables=dict(os.environ), hidden=False)
+    cwd, previous, stack = state["cwd"], state["previous"], state["stack"]
+    variables, saved_vars = state["variables"], []
+    hidden = state["hidden"]  # unseen assignments make a ${NAME:-default} unsure
     conditional = False
     i, case_patterns, array = 0, [], False
     # Open groups as [closing word, folders to restore, commands seen inside]: a group's output can feed a shell.
@@ -1682,14 +1768,18 @@ def parse_shell(cmd, cwd, cfg, depth):
                 denied = check_path(source, cwd, cfg, True, read=True)
                 if denied:
                     return denied
+            uncertain = conditional or case_patterns or any(g[0] != ")" for g in groups)
             assignments = words[1:] if words[:1] in (["export"], ["local"], ["readonly"]) else words
             if assignments and all(ASSIGNMENT.match(a) for a in assignments):
                 for assignment in assignments:
                     key, value = assignment.split("=", 1)
-                    uncertain = conditional or case_patterns or any(g[0] != ")" for g in groups)
                     variables[key] = "$" + key if uncertain else value
             conditional = separator in ("||", "|", "|&", "&") or (conditional and separator == "&&")
 
+            here = list(words)  # these keep eval in this shell; env, sudo and the like start a new process
+            while here and (here[0] in ("command", "builtin", "time", "-p", "--") or ASSIGNMENT.match(here[0])):
+                here.pop(0)
+            direct_eval = here[:1] == ["eval"]
             words, command_cwd = strip_wrappers(words, cwd)
             name = os.path.basename(words[0]) if words else ""
             args = words[1:]
@@ -1712,7 +1802,10 @@ def parse_shell(cmd, cwd, cfg, depth):
                 if groups:
                     groups[-1][2].extend(pipeline)
                 pipeline = []
-            denied = inspect_words(words, command_cwd, cfg, depth)
+            child = None
+            if direct_eval and all("$" not in arg and "`" not in arg for arg in args):
+                child = dict(cwd=cwd, previous=previous, stack=list(stack), variables=variables.copy(), hidden=hidden)
+            denied = inspect_words(words, command_cwd, cfg, depth, child)
             if denied:
                 return denied
             for target in targets:
@@ -1721,6 +1814,20 @@ def parse_shell(cmd, cwd, cfg, depth):
                     return denied
             if name in ("source", ".", "eval", "declare", "typeset", "mapfile", "readarray", "getopts"):
                 hidden = True
+            if child is not None and separator not in ("|", "|&", "&"):
+                if uncertain:
+                    if child["cwd"] != cwd:
+                        cwd = "$UNKNOWN"
+                    if child["previous"] != previous:
+                        previous = None
+                    if child["stack"] != stack:
+                        stack = []
+                    for key in variables.keys() | child["variables"].keys():
+                        if variables.get(key) != child["variables"].get(key):
+                            variables[key] = "$" + key
+                else:
+                    cwd, previous, stack = child["cwd"], child["previous"], child["stack"]
+                    variables = child["variables"]
             if name == "read":
                 variables.update((key, "$" + key) for key in args if key.isidentifier())
             if name == "unset":
@@ -1772,6 +1879,7 @@ def parse_shell(cmd, cwd, cfg, depth):
                 denied = check_shell(script, doc_cwd, cfg, depth + 1)
                 if denied:
                     return denied
+    state.update(cwd=cwd, previous=previous, stack=stack, variables=variables, hidden=hidden)
     return None
 
 

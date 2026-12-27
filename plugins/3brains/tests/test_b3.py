@@ -131,6 +131,20 @@ class TestClassify(unittest.TestCase):
 
 
 class TestRun(Base):
+    def test_timeout_note_and_log(self):
+        for agent, mode in (("agy", "timeout"), ("codex", "timeout"), ("codex", "exit124")):
+            with self.subTest(agent=agent, mode=mode):
+                r = self.b3("run", agent, "--brief", str(self.tmp / "brief.md"), "--timeout", "1", mode=mode)
+                self.assertEqual(r.returncode, b3.EXIT_ERROR, r.stdout + r.stderr)
+                self.assertIn("EXIT: 124", r.stdout)
+                if mode == "timeout":
+                    self.assertIn("NOTE: timed out after 1s; raise --timeout or narrow the brief", r.stdout)
+                    self.assertIn("RAW: ", r.stdout.splitlines())
+                else:
+                    self.assertNotIn("timed out", r.stdout)
+                log = self.repo / ".3brains/runs/runs.jsonl"
+                self.assertIs(json.loads(log.read_text().splitlines()[-1])["timed_out"], mode == "timeout")
+
     def test_codex_ok_in_scope(self):
         r = self.b3("run", "codex", "--brief", str(self.tmp / "brief.md"), "--files", "a/", extra={"FAKE_WRITE": "a/new.txt"})
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)

@@ -12,7 +12,10 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from test_b3 import B3, GUARD, Base, b3
+if __package__:
+    from .test_b3 import B3, GUARD, Base, b3
+else:
+    from test_b3 import B3, GUARD, Base, b3
 import guard
 
 
@@ -1042,7 +1045,7 @@ class TestGuardSafety(Base):
         (self.repo / "b/.env").touch()
         (self.repo / "a/out").symlink_to("/etc")
         self.check_commands(
-            blocked=["cat b/*", "touch a/o*/x"], allowed=["cat a/*.py"])
+            blocked=["touch a/o*/x"], allowed=["cat b/*", "cat a/*.py"])
 
     def test_more_targets(self):
         self.b3("guard", "on")
@@ -1118,9 +1121,98 @@ class TestGuardTables(Base):
         for path in ("app/x.json", "backup/.env", "routes/$postId.tsx"):
             (self.repo / path).parent.mkdir(exist_ok=True)
             (self.repo / path).write_text("x")
-        self.table({"protected path": ["cp backup/.e* .", "rsync -a backup/.e* .", "cp -r /missing/.git* .",
-                                       "mv ./* /tmp/x"]},
+        self.table({"protected path": ["cp backup/.e* .", "rsync -a backup/.e* .", "cp -r /missing/.git* ."], self.ROOT: ["mv ./* /tmp/x"]},
                    ["mv app/* .", "cp -r app/* .", "rsync -a app/* .", "scp -r host:out/* .", 'cp "$X"/* app/', "cp routes/* app/"])
+
+    def test_shell_dotfiles(self):
+        (self.repo / "app").mkdir()
+        (self.repo / "app/.env").touch()
+        self.table({self.READ: ["cat .e*", "cat app/.*", "cat app/.e*", "cat app/.[^.]*", "shopt -s dotglob; cat app/*",
+                                "shopt -s dot''glob; cat app/*", "bash -O dotglob -c 'cat app/*'", "GLOBIGNORE=x; cat app/*",
+                                "setopt GLOB_DOTS; cat app/*", "setopt globdots; cat app/*", "cat app/*(D)",
+                                "eval 'cat app/*'; shopt -s dot''glob", "bash -c \"shopt -s dot''glob\"; cat app/*",
+                                "cat {app/.*,a/*}", "cat app/*; echo BASHOPTS", "shopt -s dotglob; cat app/[.]env"],
+                    self.ROOT: ["rm -rf " + p for p in ("*", "./*", "?*", "*/", "*/*", "*/.", "{*,x}", "[!.]*")] +
+                               ["mv ./* /tmp/x"], "protected path": ["rm -rf .[^.]*"]},
+                   ["cat app/*", "cat app/[.]env", "grep x app/*", "mv app/* .", 'cat "$PWD"/app/*', "rm -rf build/*", "cat *"])
+        for env in ({"GLOBIGNORE": "x"}, {"BASHOPTS": "extglob:dotglob"}):
+            with mock.patch.dict(os.environ, env):
+                self.table({self.READ: ["cat app/*", "bash -c 'cat app/*'"]})
+
+    def test_git_toplevel(self):
+        top = "$(git rev-parse --show-toplevel)"
+        cmd = 'cd "' + top + '" && touch x'
+        self.table({self.READ: ['cd "' + top + '" && touch .env', 'r=' + top + '; touch "$r/.env"'],
+                    self.OUTSIDE: ['cd "' + top + '" && touch /etc/x'],
+                    "cannot verify": ["source file; " + cmd, 'cd "$(git rev-parse --git-dir)" && touch x',
+                                      'cd "$NO_SUCH_DIR" && ' + cmd, "cd missing && " + cmd,
+                                      "GIT_DIR=.git; " + cmd, "GIT_DIR=.git GIT_WORK_TREE=/etc bash -c '" + cmd + "'",
+                                      "env GIT_WORK_TREE=/etc sh -c '" + cmd + "'"]},
+                   ['cd "' + top + '" && touch a/x', "cd a && cd " + top + " && touch b/x",
+                    'r=' + top + '; touch "$r/a/x"', 'cd "$( git  rev-parse   --show-toplevel )" && touch a/x'])
+        for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_CEILING_DIRECTORIES", "GIT_DISCOVERY_ACROSS_FILESYSTEM"):
+            with mock.patch.dict(os.environ, {key: "x"}):
+                self.table({"cannot verify": [cmd]})
+        with mock.patch.object(guard.subprocess, "run", side_effect=subprocess.TimeoutExpired("git", 2)):
+            self.table({"cannot verify": [cmd]})
+        with mock.patch.dict(os.environ, {"GIT_PAGER": "cat", "GIT_EDITOR": "true"}):
+            self.table({}, [cmd])
+        folder = self.repo / "app[id]"
+        folder.mkdir()
+        self.git("init", "-q", cwd=folder)
+        (folder / ".env").touch()
+        self.table({self.READ: ['cd app[id] && cat "' + top + '"/.en?']}, ['cd app[id] && cat "' + top + '"/*'])
+        outside = self.tmp / "outside"
+        outside.mkdir()
+        self.git("init", "-q", cwd=outside)
+        with mock.patch.object(guard.tempfile, "gettempdir", return_value=str(self.repo)):
+            self.table({self.OUTSIDE: [f"cd {outside} && " + cmd]})
+
+        self.table({"cannot verify": ["read GIT_WORK_TREE <<< /etc; export GIT_WORK_TREE; cd " + top + " && touch x",
+                                      "for GIT_WORK_TREE in /etc; do export GIT_WORK_TREE; " + cmd + "; done",
+                                      "git() { echo /etc; }; cd " + top + " && touch x", "alias git=foo; " + cmd,
+                                      "read GIT_CONFIG_COUNT; " + cmd]},
+                   ["GIT_PAGER=cat git log"])
+
+    def test_find_groups_and_depth(self):
+        edit = "-type f -exec sed -i s/a/b/ {} +"
+        chmod = "-exec chmod 600 {} +"
+        prune = "-path ./.git -prune -o -path ./.3brains -prune -o "
+        self.table({self.WRITE: ["find . " + expr for expr in (
+            "-mindepth 4 " + edit, "-mindepth 9 " + edit, "-mindepth 999999999 " + edit, "-path './*/*/*/*/*' " + edit,
+            r"-exec cp {} {}.bak \;", r"-exec sh -c 'echo x > {}.new' \;",
+            r"\( -path '*/.*' -o -name '*.py' \) -type f " + chmod, r"\( -path './.*' -o -empty \) " + chmod,
+            r"-not -path './.git/*' -not -path './.3brains/*' \( -path '*/.*' -o -name node_modules \) " + chmod,
+            r"-maxdepth 2 \( -not -type d , -path ./.3brains -name '.git*' \) -type f " + chmod,
+            r"! \( ! -regex '.*/\(\.git\|src\)/.*' \) " + edit, "-not -path './[^.]*' " + edit,
+            "-mindepth $d " + prune + edit, "-maxdepth $d " + edit, "-false -o " + edit)] +
+            [r'read p; find . \( -path "$p" -o -type l \) -exec sed -i s/a/b/ {} +']},
+                   ["find . -mindepth 2 -maxdepth 1 " + edit, "for d in 1 2 3; do find . -maxdepth $d -type f | wc -l; done",
+                    "find . -false " + edit, "find . -xdev " + prune + edit, "find . -true -mount -noleaf -daystart -follow " + prune + edit])
+
+    def test_find_action_reach(self):
+        edit = "-type f -exec sed -i s/a/b/ {} +"
+        skip = "-not -path './.git/*' -not -path './.3brains/*'"
+        prune = "-path ./.git -prune -o -path ./.3brains -prune -o"
+        chmod = "-exec chmod 600 {} +"
+        self.table({self.WRITE: ["find . " + expr for expr in (
+            prune + " -mindepth 2 " + edit, "-depth " + prune + " " + edit, "-d " + prune + " " + edit,
+            prune + " " + edit + " -o -name '*.tmp' -delete", "-maxdepth 0 -maxdepth 99 " + edit,
+            r"\( " + skip + r" -o -type f \) -exec sed -i s/a/b/ {} +", "-path './.*' -name node_modules -prune -o " + edit,
+            r"-not \( -path './.git/*' -type d \) -not -path './.3brains/*' " + edit, skip + " " + chmod,
+            "-type d -not -path ./.git -not -path ./.3brains -exec chmod 700 {} +", "-not -name config -not -name guard.json " + edit,
+            r"-not -regex './\.git/*' -not -path './.3brains/*' " + edit, "-size 1 -prune -o " + edit,
+            "-maxdepth 99 -maxdepth 2 " + edit, r"-exec test {} \; -or " + edit, "-mindepth 1 -prune , " + chmod,
+            "-not -regex '.*(git|3brains).*' " + edit, "-regextype posix-basic -not -regex '.*' " + edit)],
+                    "could not inspect": ["find . -maxdepth x " + edit, "find . -mindepth -1 " + edit]},
+                   ["find . " + expr for expr in (skip + " " + edit, prune + " " + edit,
+                    r"-not \( -path ./.git -prune \) -not \( -path ./.3brains -prune \) " + edit,
+                    "-maxdepth 1 " + edit, "-not -path '*/.git*' -not -path '*/.3brains*' " + chmod,
+                    "-maxdepth 99 -maxdepth 0 " + chmod, "-mindepth 2 -mindepth 1 " + prune + " " + edit,
+                    "-exec echo {} + -or " + chmod, "-type f -and -exec cat {} +")])
+        (self.repo / ".git").rename(self.repo / "metadata")
+        (self.repo / ".git").write_text("gitdir: metadata\n")
+        self.table({self.WRITE: ["find . " + skip + " " + edit]})
 
     def test_folder_stays_unknown(self):
         self.table({"cannot verify": ['cd "$X" && cd .. && rm -rf out', "cd - ; cd .. ; touch x",
@@ -1209,8 +1301,8 @@ class TestGuardTables(Base):
 
     def test_globs(self):
         self.table({self.WRITE: ["rm .3brains/*", "rm .3brains/guard.jso?", "cp a/x.txt .gi?/hooks/pre-commit"],
-                    self.READ: ["cat .en?", "cat .e*", "cat *", "cat cred*.json", "cat *.pem", "rm -rf ./*"]},
-                   ["cat *.json", "wc -l data/*.csv", "jq . *.json", "rm -rf dist/*", "rm build/*", "rm -rf packages/*/dist",
+                    self.READ: ["cat .en?", "cat .e*", "cat cred*.json", "cat *.pem"], self.ROOT: ["rm -rf ./*"]},
+                   ["cat *", "cat *.json", "wc -l data/*.csv", "jq . *.json", "rm -rf dist/*", "rm build/*", "rm -rf packages/*/dist",
                     "chmod 644 build/*", "mv src/* dst/", "cat src/*"])
         (self.repo / ".env").unlink()
         self.table({self.ROOT: ["rm -rf *", "rm -rf ./*", f"rm -rf {self.repo}/*"]}, ["cat *"])
@@ -1353,17 +1445,18 @@ class TestGuardTables(Base):
                    ["mv src/app.py .", 'mv build/x.o "$PWD"', "mv -t . src/app.py", "mv src/app.py ./", "cd a && mv x.txt .."])
 
     def test_partly_quoted_wildcards(self):
-        self.table({self.READ: ['cat "$PWD"/.env*', 'cat "$PWD"/*', 'cat "./".en?', 'cat "$HOME"/.ss?/config', "cat '.'e*", 'cat "."{env,x}', 'touch "."{env,x}',
+        self.table({self.READ: ['cat "$PWD"/.env*', 'cat "./".en?', 'cat "$HOME"/.ss?/config', "cat '.'e*", 'cat "."{env,x}', 'touch "."{env,x}',
                                 'cat "${PWD}"/.en[v]', 'D="$PWD"; cat "$D"/.e*', r"cat .en\v", 'head -1 ./"a"/../.env*'],
                     self.WRITE: ['touch "$PWD"/.gi?/x', 'touch "$PWD"/.3brains/*', 'cp a/x.txt ".gi"?/config']},
-                   ['cat "$PWD"/*.json', 'cat "$PWD"/a/*', "cat 'a*'", 'cat "a{b,c}"', 'cat "$PWD/.en?"', 'touch "$PWD"/build/*',
+                   ['cat "$PWD"/*', 'cat "$PWD"/*.json', 'cat "$PWD"/a/*', "cat 'a*'", 'cat "a{b,c}"', 'cat "$PWD/.en?"', 'touch "$PWD"/build/*',
                     'cat "$PWD"/{a,b}/*.txt', "cat <<'EOF' > a/new\n$(git push)\nEOF"])
         folder = self.repo / "app[id]"
         folder.mkdir()
         (folder / ".env").touch()
         cfg = guard.load_cfg(self.repo / ".3brains" / "guard.json")
-        for cmd in ("cat *", 'cat "$PWD"/*', "cat ./.en?"):
-            self.assertIn(self.READ, guard.check_shell(cmd, str(folder), cfg) or "allowed", cmd)
+        for cmd in ("cat *", 'cat "$PWD"/*'):
+            self.assertIsNone(guard.check_shell(cmd, str(folder), cfg), cmd)
+        self.assertIn(self.READ, guard.check_shell("cat ./.en?", str(folder), cfg) or "allowed")
 
     def test_remote_destinations(self):
         self.table({self.FAR: ["scp -r . user@host:/tmp/out", "scp a/x.txt host:", "scp -P 22 -i key a/x.txt host:/x", "rsync -a src/ rsync://host/mod",
@@ -1404,6 +1497,30 @@ class TestGuardTables(Base):
         locked.chmod(0)
         self.addCleanup(locked.chmod, 0o700)
         self.table({}, ["find locked -type f -exec grep -l x {} +"])
+
+    def test_find_patterns_on_unknown_names(self):
+        edit = " -type f -exec sed -i s/a/b/ {} +"
+        root = str(self.repo)
+        self.table({self.WRITE: ["find . -path './*/[A-Z]*'" + edit, "find . -path './*/????'" + edit,
+                                 "find . -path '*/[0-9a-f][0-9a-f]/*'" + edit,
+                                 "find . -not -path './.git/[a-z.]*' -not -path './.3brains/*'" + edit,
+                                 "find . -not -path './.git/*g' -not -path './.3brains/*'" + edit,
+                                 "find . -not -regex './\\.git/\\.*' -not -path './.3brains/*'" + edit,
+                                 "find " + root + " a \\( -path '" + root + "/*' -o -name x \\) -exec chmod 600 {} +"]},
+                   ["find . -not -path './.git*' -not -path './.3brains/**'" + edit, "find . -not -path './.*'" + edit,
+                    "find . -not -regex '\\./\\.git/.*' -not -regex '.*/\\.3brains/.*$'" + edit])
+
+    def test_find_groups_keep_protected_names(self):
+        (self.repo / "app").mkdir(exist_ok=True)
+        (self.repo / "app/.env").write_text("x")
+        edit = " -type f -exec sed -i s/a/b/ {} +"
+        self.table({self.FIND: ["find app \\( -path 'app/.*' -o -name .env \\)" + edit, "find . \\( -path './.*' -o -name .env \\) -exec cat {} +",
+                                "find app \\( -name x , -name .env \\)" + edit,
+                                "find app \\( \\( -path 'app/*' -o -name .env \\) -o -name x \\)" + edit,
+                                "find app ! ! -name .env" + edit, "find app \\( \\( -empty , -empty \\) -o -name .env \\)" + edit],
+                    self.WRITE: ["find app \\( -path 'app/.*' -o -name .git \\)" + edit,
+                                 "find app \\( -path 'app/.*' -o -path '*/.3brains/guard.json' \\)" + edit]},
+                   ["find . \\( -path './.*' -o -name .env \\) -print", "find . -name '*.py' \\( -path './*' -o -name x \\)" + edit])
 
     def test_blank_arguments(self):
         self.table({"missing or invalid file path": ["touch ''", "touch ' '", "echo x > ''", "rm ' '"],

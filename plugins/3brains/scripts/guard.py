@@ -1233,7 +1233,7 @@ def read_targets(name, args):
         if name == "curl":
             arg = re.sub(r"^-[TFd]", "", arg)
             if "@" in arg or "<" in arg:
-                arg = re.split(r"[@<]", arg, 1)[1].partition(";")[0]
+                arg = re.split(r"[@<]", arg, maxsplit=1)[1].partition(";")[0]
         elif arg.startswith("@"):
             arg = arg[1:]
         if name == "scp" and ":" in arg:

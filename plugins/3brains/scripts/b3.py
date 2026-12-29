@@ -220,12 +220,13 @@ LEAK_RULES = [
     ("slack-token", re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b")),
     ("api-key-sk", re.compile(r"\bsk-[A-Za-z0-9_-]{24,}\b")),
     # A name starts only where a run of name characters starts, and spaces are bounded: this keeps the search linear.
-    # Other keys (cache_key, sort_key) and a bare token often hold ordinary words, so such values do not count for them.
+    # Other keys (cache_key, sort_key), bare tokens, pagination and CSRF tokens often hold ordinary words.
     # A value of letters only, in any case, is ordinary for these keys. For a token it must be lowercase.
     ("assigned-secret", re.compile(
         r"""(?i)(?<![\w-])(?:(?:[\w-]*[_-])?(?:password|passwd|secret|api[_-]?key"""
-        r"""|(?:access|account|auth|client|encryption|master|private|secret|service|signing|ssh|deploy|session|webhook|license)[_-]key)|[\w-]*[_-]token"""
-        r"""|token(?!['"]?\s{0,20}[:=]\s{0,20}['"](?-i:[a-z]+(?:[_.:/-][a-z]+)*)['"])"""
+        r"""|(?:access|account|auth|client|encryption|master|private|secret|service|signing|ssh|deploy|session|webhook|license)[_-]key)"""
+        r"""|(?!(?:(?:page|next|next_page|continuation|csrf)[_-])?token['"]?\s{0,20}[:=]\s{0,20}['"](?-i:[a-z]+(?:[_.:/-][a-z]+)*)['"])"""
+        r"""(?:[\w-]*[_-])?token"""
         r"""|[\w-]*[_-]key(?!['"]?\s{0,20}[:=]\s{0,20}['"](?:[a-z]+|\d{1,3})(?:[_.:/-](?:[a-z]+|\d{1,3}))*['"]))\b"""
         r"""\s{0,20}['"]?\s{0,20}[:=]\s{0,20}['"][^'"\s]{8,}['"]""")),
     ("env-secret", re.compile(r"(?m)^[ \t]*(?:export[ \t]+)?(?=[A-Z])[A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD)[ \t]*=[ \t]*"

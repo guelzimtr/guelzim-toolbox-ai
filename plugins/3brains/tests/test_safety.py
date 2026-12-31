@@ -909,7 +909,7 @@ class TestGuardSafety(Base):
         self.check_commands(
             allowed=["echo hi > a/ok", "tee a/ok", "touch .3brains/brief.md", "echo > /dev/null",
                      "echo > /dev/stdout", "echo > /dev/stderr", "echo > /dev/tty",
-                     f"touch {self.tmp / 'temp'}", "cat <<EOF\nhello > .env\nEOF"],
+                     "touch /tmp/b3-temp", "cat <<EOF\nhello > .env\nEOF"],
             blocked=["echo > \"$UNRESOLVED\"", "echo hi > .env", "echo hi >> .3brains/guard.json", "echo hi &> .git/config",
                      "tee .3brains/limits.json", "cp a/x.txt .3brains/worktrees.json",
                      "mv .3brains/.lock a/x.txt", "ln -s a/x.txt .env", "install a/x.txt /etc/test",

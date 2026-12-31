@@ -4,15 +4,35 @@ permissions:
   contents: read
 jobs:
   test:
-    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest]
+        python: ["3.11", "3.14"]
+        include:
+          - os: ubuntu-24.04  # ubuntu-latest no longer has Python 3.8
+            python: "3.8"
+          - os: macos-latest
+            python: "3.14"
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          python-version: "${{ matrix.python }}"
       - name: 3brains tests
         working-directory: plugins/3brains
         run: python3 -m unittest discover -s tests -v
       - name: 3brains release check
         working-directory: plugins/3brains
         run: python3 scripts/check_release.py
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+      - run: python3 -m pip install ruff==0.17.8
+      - run: ruff check plugins/3brains

@@ -2223,7 +2223,7 @@ def main(argv=None):
         except Exception as e:  # Always return a machine-readable status at this CLI boundary.
             emit([("STATUS", "ERROR"), ("RAW", error_line(e))])
             return EXIT_ERROR
-        except (SystemExit, KeyboardInterrupt) as e:
+        except (SystemExit, KeyboardInterrupt):
             emit([("STATUS", "ERROR"), ("NOTE", "interrupted")]
                  + ([("SCOPE_CHECK", "UNVERIFIED: interrupted; edits may exist, inspect the working tree")] if a.cmd == "run" else []))
             raise

@@ -701,7 +701,18 @@ class TestProcessSafety(Base):
         self.assertEqual(b3.agent_run(["cat"], self.repo, 20, text), (0, text, "", False, False))
 
 
+def fixed_temp(test):
+    """Make /tmp the guard's temporary folder: the commands in the tests name it, and macOS has another one."""
+    patcher = mock.patch.object(guard.tempfile, "gettempdir", return_value="/tmp")
+    patcher.start()
+    test.addCleanup(patcher.stop)
+
+
 class TestGuardSafety(Base):
+    def setUp(self):
+        super().setUp()
+        fixed_temp(self)
+
     def guard(self, cmd, tool="Bash", cwd=None):
         data = {"tool_name": tool, "tool_input": {"command" if tool == "Bash" else "file_path": cmd},
                 "cwd": str(cwd or self.repo)}
@@ -898,7 +909,7 @@ class TestGuardSafety(Base):
         self.check_commands(
             allowed=["echo hi > a/ok", "tee a/ok", "touch .3brains/brief.md", "echo > /dev/null",
                      "echo > /dev/stdout", "echo > /dev/stderr", "echo > /dev/tty",
-                     f"touch {self.tmp / 'temp'}", "cat <<EOF\nhello > .env\nEOF"],
+                     "touch /tmp/b3-temp", "cat <<EOF\nhello > .env\nEOF"],
             blocked=["echo > \"$UNRESOLVED\"", "echo hi > .env", "echo hi >> .3brains/guard.json", "echo hi &> .git/config",
                      "tee .3brains/limits.json", "cp a/x.txt .3brains/worktrees.json",
                      "mv .3brains/.lock a/x.txt", "ln -s a/x.txt .env", "install a/x.txt /etc/test",
@@ -1093,6 +1104,7 @@ class TestGuardTables(Base):
 
     def setUp(self):
         super().setUp()
+        fixed_temp(self)
         for name in (".env", "a/one.py", "b/data.json", "src/app.py", "build/x.o", "packages/p/dist/x.js", "credentials/README"):
             path = self.repo / name
             path.parent.mkdir(parents=True, exist_ok=True)

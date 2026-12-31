@@ -1,0 +1,8 @@
+target-version = "py38"
+
+[lint]
+select = ["E9", "F", "PLE", "B"]
+ignore = [
+    "B905", # zip(strict=...) requires Python 3.10.
+    "B023", # The lambdas run within the same loop iteration.
+]

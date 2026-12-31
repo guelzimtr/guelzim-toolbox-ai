@@ -8,8 +8,12 @@ import sys
 import time
 from unittest import mock
 
-import test_b3
-from test_b3 import Base, b3
+if __package__:
+    from . import test_b3
+else:
+    import test_b3
+
+Base, b3 = test_b3.Base, test_b3.b3
 
 
 class Integrity(Base):
@@ -243,6 +247,17 @@ class Integrity(Base):
             self.assertTrue(b3.detect_leaks(name + ' = "' + "abcdEfgh" + "IjklMnop" + '"'), name)
         for name in ("password", "client_secret", "api_key", "MY_API_TOKEN"):  # ordinary words are no excuse here
             self.assertTrue(b3.detect_leaks(name + '="' + "correct-horse" + '"'), name)
+
+    def test_pagination_tokens(self):
+        for stem in ("page", "next", "next_page", "continuation", "csrf"):
+            for sep in ("_", "-"):
+                name = stem + sep + "token"
+                line = name + ' = "' + "continue_here" + '"'
+                self.assertEqual(b3.detect_leaks(line), [], name)
+                for prefix in ("api_", "access_", "auth_", "refresh_", "secret_", "my_"):
+                    self.assertEqual(b3.detect_leaks(prefix + line), ["assigned-secret"], prefix + name)
+                for value in ("continueHere", "continue2", "12345678"):
+                    self.assertEqual(b3.detect_leaks(name + '="' + value + '"'), ["assigned-secret"], name)
 
     def test_pattern_speed(self):
         header = "-----BEGIN " + "PRIVATE KEY-----"

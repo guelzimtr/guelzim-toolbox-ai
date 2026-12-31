@@ -1,5 +1,16 @@
 # Changelog
 
+## [Unreleased]
+
+To check when upgrading: with the guard on, a wildcard in Bash no longer matches hidden files unless it starts with a dot, so `cat *` passes where a `.env` exists.
+
+- Guard: Follow the shell's rule for wildcards and hidden files. Commands that turn on `dotglob` or a similar option are still checked against hidden files (#6).
+- Guard: Resolve `$(git rev-parse --show-toplevel)`, for example in `cd "$(git rev-parse --show-toplevel)" && touch a/x` (#7).
+- Guard: Evaluate `find` expressions instead of matching their parts. Exclusions in one alternative, after `-mindepth` or `-depth`, or that miss the folder itself no longer count as full ones (#23).
+- Guard: Treat `[^...]` as a negated set, as Bash and `find` do. `rm -rf .[^.]*` is refused in a repository root.
+- Secret scan: Accept ordinary words in `page_token`, `next_token`, `next_page_token`, `continuation_token` and `csrf_token` (#8).
+- Tests run on Python 3.8, 3.11 and 3.14 on Linux and on Python 3.14 on macOS, with `ruff` as a linter (#13).
+
 ## [0.4.1] - 2026-12-26
 
 To check when upgrading: with the guard on, `find . -type f -exec sed -i ...` must now leave out `.3brains` as well as `.git`, and `patch`, `mkdir`, `git apply`, `gzip` and `gunzip` cannot write outside the allowed folders.

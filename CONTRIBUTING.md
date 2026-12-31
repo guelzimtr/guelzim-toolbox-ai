@@ -34,7 +34,7 @@ Run lint from the repository root. Ruff is a development tool only. The plugin h
 uvx ruff@0.17.8 check plugins/3brains
 ```
 
-All three checks must pass. On every push and PR, CI runs the tests and release check on Ubuntu with Python 3.8, 3.11 and 3.14 and on macOS with Python 3.14. Lint runs on Ubuntu with Python 3.14.
+All three checks must pass. On every push and PR, CI runs the tests and release check on Ubuntu with Python 3.8 (on Ubuntu 24.04), 3.11 and 3.14 and on macOS with Python 3.14. Lint runs on Ubuntu with Python 3.14.
 
 Tests use fake `codex` and `agy` binaries in `tests/fakebin` (modes such as `ok`, `limit_daily`, `limit_weekly`, `transient_then_ok`, `server_down`, `error`, `scope_violation`, `perm_denied`, `empty`). The two files must stay identical. They do not call real services, so say in your PR if you also tested with the real CLIs.
 

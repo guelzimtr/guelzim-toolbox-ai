@@ -1786,11 +1786,12 @@ def cmd_split(a):
             path = sd / "scopes.json"
             try:
                 scopes = read_state_json(path, {})
-            except (OSError, ValueError):
-                scopes = None
-            if not isinstance(scopes, dict):
-                return split_error(f"{path} cannot be read: inspect the main checkout, delete this file by hand, "
-                                   "then repeat with --accept-main")
+                reason = "" if isinstance(scopes, dict) else "not an object"
+            except (OSError, ValueError) as e:
+                reason = error_line(e)
+            if reason:
+                return split_error(f"{path} cannot be read ({reason}). Restore access to it. If it is damaged, move it aside, "
+                                   "inspect the main checkout and repeat with --accept-main")
             tags = []
             if a.action == "apply" and not manifest:
                 scopes.pop(MAIN_SCOPE, None)

@@ -342,7 +342,7 @@ class TestSplitSafety(Base):
         for args in (("create", "--slices", "a"), ("apply", "--accept-main")):
             r = self.b3("split", *args)
             self.assertEqual(r.returncode, 12)
-            self.assertIn("delete this file by hand", json.loads(r.stdout)["error"])
+            self.assertIn("move it aside", json.loads(r.stdout)["error"])
         for _ in range(2):
             r = self.b3("split", "clean")
             self.assertEqual(r.returncode, 0)

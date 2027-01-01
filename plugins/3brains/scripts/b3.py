@@ -1914,11 +1914,11 @@ def snapshot(root, folder):
         env = dict(os.environ, GIT_INDEX_FILE=str(copy), GIT_OBJECT_DIRECTORY=str(objects),
                    GIT_ALTERNATE_OBJECT_DIRECTORIES=alternate)
         # Untracked files with a secret's name stay out of the stored objects.
-        secrets = [p for p in git_paths(["ls-files", "-z", "--others", "--exclude-standard"], root)
+        withheld = [p for p in git_paths(["ls-files", "-z", "--others", "--exclude-standard"], root)
                    if p and secret_name(Path(p).name)]
-        sh(["git", "add", "-A", "--", ":/"] + [":(top,exclude,literal)" + p for p in secrets], cwd=root, env=env, check=True)
+        sh(["git", "add", "-A", "--", ":/"] + [":(top,exclude,literal)" + p for p in withheld], cwd=root, env=env, check=True)
         tree = sh(["git", "write-tree"], cwd=root, env=env, check=True).stdout.strip()
-    return tree, env, secrets
+    return tree, env, withheld
 
 
 def review_diff(a):
@@ -1935,8 +1935,8 @@ def review_diff(a):
         prior = max((int(k) for k in rounds if int(k) < a.round), default=None)
         dest = folder / f"{a.round}.diff"
         regular_path(dest)
-        tree, env, secrets = snapshot(root, folder)
-        result = dict(status="OK", round=a.round, since_round=prior, diff=None, files=[], omitted=secrets)
+        tree, env, withheld = snapshot(root, folder)
+        result = dict(status="OK", round=a.round, since_round=prior, diff=None, files=[], omitted=withheld)
         if prior is None:
             result["note"] = "The first review covers the whole change."
         else:
@@ -1944,7 +1944,7 @@ def review_diff(a):
             pair = [rounds[str(prior)], tree]
             names = sh(cmd + ["--name-only", "-z"] + pair, cwd=root, env=env, check=True).stdout
             for name in names.split("\0"):
-                if name and name not in secrets:
+                if name and name not in withheld:
                     result["omitted" if secret_name(Path(name).name) else "files"].append(name)
             patch = b""
             if result["files"]:

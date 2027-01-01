@@ -82,7 +82,11 @@ The built-in scan reports up to 50 locations and rule IDs. It reads each changed
 
 ## `SCOPE_VIOLATION` (exit 13)
 
-Review the paths and HEAD before continuing. A concurrent editor can trigger exit 13, including during review or planning. Check staged changes, ignored credentials, Git configuration, hooks and `.git/info`. `REFS_MOVED` names branches, tags or the stash that changed; your own commit or `git fetch --tags` during the run has the same effect. Use `git diff --cached` for findings marked `(staged)`. A failed final snapshot returns 12. Restore access to Git and inspect partial edits before retrying.
+Review the paths and HEAD before continuing. A concurrent editor can trigger exit 13, including during review or planning. Check staged changes, ignored credentials, Git configuration, hooks and `.git/info`. `REFS_MOVED` names branches, tags or the stash that changed; your own commit during the run has the same effect. Tags from a `git fetch` are listed as `NEW_TAGS` and are no violation. Use `git diff --cached` for findings marked `(staged)`. A failed final snapshot returns 12. Restore access to Git and inspect partial edits before retrying.
+
+## `split` reports `MAIN_CHANGED` (exit 13)
+
+Something in your main checkout changed while the agents worked in their own worktrees. Nothing was applied. Look at `changed_files`, `head_moved` and `refs_moved`. If the change is yours and should stay, repeat the command with `--accept-main`. If not, find out which agent made it first.
 
 ## A round is refused (exit 3)
 

@@ -184,10 +184,11 @@ class TestSplitSafety(Base):
         self.assertEqual(self.b3("split", "create", "--slices", "c", "a").returncode, b3.EXIT_CONFLICT)
         self.assertFalse(self.worktree("c").exists())
         self.git("commit", "--allow-empty", "-qm", "new head")
-        self.assertEqual(self.b3("split", "create", "--slices", "c", "b").returncode, b3.EXIT_CONFLICT)
+        self.assertEqual(self.b3("split", "create", "--slices", "c").returncode, 13)
+        self.assertEqual(self.b3("split", "create", "--accept-main", "--slices", "c", "b").returncode, b3.EXIT_CONFLICT)
         self.assertFalse(self.worktree("c").exists())
         self.worktree("foreign").mkdir()
-        self.assertEqual(self.b3("split", "create", "--slices", "c", "foreign").returncode, b3.EXIT_CONFLICT)
+        self.assertEqual(self.b3("split", "create", "--accept-main", "--slices", "c", "foreign").returncode, b3.EXIT_CONFLICT)
         self.assertFalse(self.worktree("c").exists())
 
     def test_midway_failure_rolls_back_only_new_worktrees(self):
@@ -233,6 +234,8 @@ class TestSplitSafety(Base):
         self.assertEqual((self.repo / "a" / path.name).read_bytes(), content)
         self.assertFalse((self.repo / "a" / "x.txt").exists())
         again = self.b3("split", "apply", "--patches", str(patch))
+        (self.repo / "extra").touch()
+        self.assertEqual(self.b3("split", "apply", "--patches", str(patch)).returncode, 13)
         self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
         self.assertEqual(json.loads(again.stdout)["status"], "ALREADY_APPLIED")
         self.assertEqual(json.loads(again.stdout)["skipped"], [str(patch)])
@@ -245,12 +248,98 @@ class TestSplitSafety(Base):
         pa, pb = self.collect("a")["patch"], self.collect("b")["patch"]
         (self.repo / "b" / "y.txt").write_text("conflict\n")
         r = self.b3("split", "apply", "--patches", pa, pb)
-        self.assertEqual(r.returncode, b3.EXIT_CONFLICT)
+        self.assertEqual(r.returncode, 13)
+        self.assertEqual(json.loads(r.stdout)["changed_files"], ["b/y.txt"])
+        r = self.b3("split", "apply", "--accept-main", "--patches", pa, pb)
+        self.assertEqual(r.returncode, 14)
+        self.assertEqual(self.b3("split", "apply").returncode, 13)
         self.assertEqual((self.repo / "a" / "x.txt").read_text(), "1\n")
         self.assertEqual((self.repo / "b" / "y.txt").read_text(), "conflict\n")
-        r = self.b3("split", "apply", "--patches", pa, str(self.tmp / "missing"))
+        r = self.b3("split", "apply", "--accept-main", "--patches", pa, str(self.tmp / "missing"))
         self.assertEqual(r.returncode, b3.EXIT_ERROR)
         self.assertNotIn("Traceback", r.stderr)
+
+    def test_main_save_failure(self):
+        path = self.repo / ".3brains/scopes.json"
+        path.parent.mkdir(exist_ok=True)
+        write = b3.write_json_atomic
+
+        def fail(target, obj):
+            if target == path:
+                raise OSError("save failed")
+            write(target, obj)
+
+        args = mock.Mock(action="create", slices=["a"], accept_main=False)
+        with mock.patch.object(b3, "write_json_atomic", fail):
+            with self.assertRaises(OSError):
+                b3.split_create(args, self.repo, {}, path.parent / "worktrees.json", {self.repo}, {})
+        self.assertFalse(self.worktree("a").exists())
+        self.assertFalse(path.exists())
+        self.assertFalse(json.loads((path.parent / "worktrees.json").read_text()))
+        self.create("a")
+        (self.worktree("a") / "a/x.txt").write_text("A")
+        args.patches = [self.collect("a")["patch"]]
+        with mock.patch.object(b3, "write_json_atomic", fail), mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+            self.assertEqual(b3.split_apply(args, self.repo, {"a": {}}, path, {}), 12)
+            self.assertIn("ARE applied", json.loads(out.getvalue())["error"])
+        self.assertEqual((self.repo / "a/x.txt").read_text(), "A")
+        self.assertEqual(self.b3("split", "apply", "--patches", *args.patches).returncode, 13)
+
+    def test_main_lifecycle(self):
+        path = self.repo / ".3brains/scopes.json"
+        self.assertEqual(self.b3("scope", "start", "--name", "other", "--read-only").returncode, 0)
+        original = json.loads(path.read_text())
+        dirty = self.repo / "dirty"
+        dirty.write_text("before")
+        self.assertEqual(self.create("a")["main_dirty"], ["dirty"])
+        self.create("a", "b")
+        dirty.write_text("after")
+        for name in ("a", "c"):
+            self.assertEqual(self.b3("split", "create", "--slices", name).returncode, 13)
+        self.assertFalse(self.worktree("c").exists())
+        self.assertEqual(self.b3("split", "create", "--accept-main", "--slices", "a").returncode, 0)
+        self.assertEqual(self.b3("split", "apply").returncode, 0)
+        dirty.unlink()
+        self.assertEqual(self.b3("split", "clean", "--slices", "a").returncode, 0)
+        self.assertEqual(self.b3("split", "apply").returncode, 13)
+        self.assertEqual(self.b3("split", "apply", "--accept-main").returncode, 0)
+        self.assertEqual(self.b3("split", "apply").returncode, 0)
+        self.assertEqual(self.b3("split", "clean").returncode, 0)
+        self.assertEqual(self.b3("split", "apply").returncode, 12)
+        self.assertEqual(self.b3("split", "apply", "--accept-main").returncode, 0)
+        self.assertEqual(json.loads(path.read_text()), original)
+
+    def test_main_drift(self):
+        self.create("a")
+        (self.worktree("a") / "a/x.txt").write_text("A")
+        patch = self.collect("a")["patch"]
+        (self.repo / "b/y.txt").write_text("edit")
+        for change in ((), ("add", "b"), ("commit", "-qm", "edit"), ("branch", "other")):
+            if change:
+                self.git(*change)
+            r = self.b3("split", "apply", "--patches", patch)
+            self.assertEqual(r.returncode, 13)
+            data = json.loads(r.stdout)
+            self.assertEqual(data["status"], "MAIN_CHANGED")
+            self.assertIn("b/y.txt", data["changed_files"])
+            self.assertEqual((self.repo / "a/x.txt").read_text(), "1\n")
+        self.assertIn("refs/heads/other", data["refs_moved"])
+        self.assertTrue(data["head_moved"])
+        self.assertEqual(self.b3("split", "clean").returncode, 0)
+
+    def test_missing_and_invalid_main(self):
+        self.assertEqual(self.b3("split", "apply").returncode, 12)
+        self.create("a")
+        path = self.repo / ".3brains/scopes.json"
+        saved = json.loads(path.read_text())[b3.MAIN_SCOPE]
+        for state in ({}, {b3.MAIN_SCOPE: {}}, {b3.MAIN_SCOPE: dict(saved, cwd="/")}):
+            path.write_text(json.dumps(state))
+            for args in (("create", "--slices", "a"), ("apply",)):
+                r = self.b3("split", *args)
+                self.assertEqual(r.returncode, 12)
+                self.assertIn("--accept-main", json.loads(r.stdout)["error"])
+        path.unlink()
+        self.assertEqual(self.b3("split", "clean").returncode, 0)
 
     def test_apply_skips_already_applied_and_empty(self):
         self.create("a", "b", "empty")

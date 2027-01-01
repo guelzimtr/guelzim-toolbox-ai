@@ -88,7 +88,7 @@ The substitute continues from the existing changes. If both are at their limit, 
 A split needs at least two parts with no files in common and an agreed interface between them.
 
 1. `b3` creates one worktree per part, in a folder beside your repository named `<repository>-wt-<part>`. Each starts from your last commit. No branch is created.
-2. Codex and Claude each work in their own worktree. A read-only scope check of your main checkout before and after shows whether one of them changed it, or shared git settings, branches or tags.
+2. Codex and Claude each work in their own worktree. Do not edit your main checkout in the meantime: `b3` records its state and refuses to apply the patches if it, a branch or the shared git settings changed.
 3. `b3` collects each part as a patch and checks its files against the agreed scope.
 4. It applies the patches together. If they overlap or do not apply, nothing is applied and one agent redoes that part.
 5. It removes the worktrees, unless they contain edits that were not collected.

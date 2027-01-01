@@ -102,7 +102,7 @@ Every agent run checks the working tree, including previously dirty files, stage
 - hooks from `core.hooksPath` that are outside the repository or ignored by git. Other hook files in the repository follow the scope like any file;
 - ignored credentials.
 
-The report lists paths and ref names, never contents. Another process, or a commit of your own during the run, can cause a violation. So can a `git fetch` or `git pull` that brings new tags: it gives `REFS_MOVED`. Inspect the diff before retrying.
+The report lists paths and ref names, never contents. Another process, or a commit of your own during the run, can cause a violation. A `git fetch` during the run does not: tags it brought are listed as `NEW_TAGS`, without a violation. A tag counts as fetched if a fetch ran in the meantime and it was listed there or points to a commit on a remote branch. A tag made by hand on such a commit, during a run with a fetch, looks the same, so check `NEW_TAGS`. Inspect the diff before retrying.
 
 Ignored names include `.env` and its variants except example, sample, template and dist, extensionless credentials and credentials data files, key files and protected rc files. Ignored key and certificate files (`*.pem`, `*.key`, `*.p12`, `*.pfx`, `id_rsa*`, `id_ed25519*`) inside `node_modules`, `.venv`, `venv`, `site-packages`, `vendor` or `target` do not count, because installed packages contain them. Other ignored files and ignored runtime state under `.3brains/` escape this check.
 
@@ -169,9 +169,11 @@ Each part gets a worktree beside the repository, named `<repository>-wt-<part>`,
 |---:|---|
 | 0 | Done, or nothing left to do |
 | 3 | `clean` refused: edits not collected, ignored files, or a worktree the plugin did not create |
-| 12 | Invalid name, missing patch, unsupported repository or another error |
-| 13 | `collect` found files outside the scope |
+| 12 | Invalid name, missing patch, unsupported repository, no recorded state of the main checkout, or another error |
+| 13 | `collect` found files outside the scope, or the main checkout changed (`MAIN_CHANGED`) |
 | 14 | Conflict: `create` found an unusable worktree, or the patches overlap or do not apply |
+
+**The main checkout must not change.** `create` records its state, and `create` and `apply` refuse with `MAIN_CHANGED` when a file, the commit, a branch or Git's settings changed since then. Edits that were there before `create` do not count. A successful `apply` records the new state. Inspect the reported paths. If you made the change yourself, repeat the command with `--accept-main`. The same option helps with a split started by an older version, or a patch applied after `clean`, where no state is recorded.
 
 ## guard, limits and agy access
 

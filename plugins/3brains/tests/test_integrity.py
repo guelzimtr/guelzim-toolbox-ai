@@ -327,6 +327,45 @@ class Integrity(Base):
         (self.repo / ".git/info/exclude").unlink()
         self.assertEqual(self.invoke("codex", "--files", "a").returncode, 0)
 
+    def test_fetched_tags_during_run(self):
+        remote = self.tmp / "remote.git"
+        self.git("clone", "--bare", ".", str(remote))
+        self.git("remote", "add", "origin", str(remote))
+        self.git("fetch", "origin")
+        self.git("tag", "light", cwd=remote)
+        self.git("tag", "-a", "annotated", "-m", "message", cwd=remote)
+        agent = self.tmp / "codex"
+        agent.write_text("#!/bin/sh\ngit fetch origin || exit 1\necho done\n")
+        agent.chmod(0o755)
+        r = self.invoke("codex", "--mode", "review", extra={"PATH": str(self.tmp) + ":" + self.env["PATH"]})
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn('NEW_TAGS: ["refs/tags/annotated", "refs/tags/light"]', r.stdout)
+        self.assertNotIn("REFS_MOVED", r.stdout)
+        self.assertIn("fetch", r.stdout)
+        self.assertFalse(self.check(lambda: self.git("tag", "manual"))[0])
+        self.git("commit", "--allow-empty", "-qm", "local")
+        check = b3.WriteCheck(self.repo, [], True)
+        self.git("tag", "local")
+        self.git("tag", "-f", "light")
+        self.git("tag", "-d", "annotated")
+        self.git("fetch", "--no-tags", "origin")
+        fields, ok, _ = check.report()
+        self.assertFalse(ok)
+        self.assertEqual(json.loads(dict(fields)["REFS_MOVED"]),
+                         ["refs/tags/annotated", "refs/tags/light", "refs/tags/local"])
+
+    def test_explicit_tag_fetch_and_old_scope(self):
+        remote = self.tmp / "remote.git"
+        self.git("clone", "--bare", ".", str(remote))
+        self.git("tag", "explicit", cwd=remote)
+        check = b3.WriteCheck(self.repo, [], True)
+        saved = vars(check).copy()
+        del saved["fetched"]
+        self.git("fetch", str(remote), "tag", "explicit")
+        self.assertFalse(any(check.changed()))
+        self.assertTrue(check.report()[1])
+        self.assertFalse(b3.WriteCheck.restore(saved).report()[1])
+
     def test_refs(self):
         self.git("branch", "other")
         self.git("tag", "v1")

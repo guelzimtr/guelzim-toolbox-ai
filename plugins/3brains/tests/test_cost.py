@@ -112,6 +112,7 @@ fi
             self.log("extend", "--task", task, "--rounds", "1")
             self.assertEqual(self.b3("scope", "start", "--read-only", *args).returncode, 0)
         self.assertFalse(self.calls())
+        self.assertEqual(self.b3("review-diff", "--task", "", "--round", "0").returncode, 12)
         for cmd in (("run", "codex", "--brief", "missing"), ("scope", "start", "--read-only")):
             result = self.b3(*cmd, "--task", "t20000101T000000-abcdef")
             self.assertEqual((result.returncode, result.stdout.split("\n")[0]), (12, "STATUS: ERROR"))
@@ -124,6 +125,10 @@ fi
         for n, total in enumerate((10, 30, 5)):
             self.log("usage", "--task", self.task, "--role", "reviewer", "--tokens", str(total),
                      "--round", str(n), "--continued")
+        other = self.log("task", "--class", "L")["task"]
+        for name, total in (("a", 50), ("b", 80), ("a", 70)):
+            self.log("usage", "--task", other, "--role", "implementer", "--name", name, "--tokens", str(total), "--continued")
+        self.assertEqual(self.log("cost")["by_class"]["L"]["by_agent"]["claude"]["tokens_reported"], 150)
         report = self.log("cost")
-        self.assertEqual(report["by_agent"]["claude"]["tokens_reported"], 35)
+        self.assertEqual(report["by_agent"]["claude"]["tokens_reported"], 35 + 150)
         self.assertEqual(report["reviews"]["claude"]["later"]["tokens_reported"], 25)

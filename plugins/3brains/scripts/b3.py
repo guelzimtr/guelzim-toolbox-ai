@@ -567,7 +567,7 @@ class RoundLimit(ValueError):
 
 def check_round(a):
     """Resolve the task before any work starts, and refuse a round above its limit."""
-    if a.task:
+    if a.task is not None:
         task_fields(a, a.workdir)
         limit = round_limit(a, a.workdir)
         if a.round > limit:
@@ -663,7 +663,7 @@ def runlog_cost(cwd=None):
             agent = row["agent"]
             if agent == "claude" and type(row.get("tokens")) is int and 0 <= row["tokens"] <= 10**20:
                 seen["claude_usage"].add(task)
-                key = task, str(row.get("role"))
+                key = task, str(row.get("role")), str(row.get("name"))
                 total = row["tokens"]
                 prior = previous.get(key, 0)
                 if row.get("continued") is True and prior <= total:
@@ -707,6 +707,14 @@ def bounded(value):
     return int(value)
 
 
+def slice_name(value):
+    try:
+        validate_slice(value)
+    except ValueError as e:
+        raise argparse.ArgumentTypeError(str(e)) from None
+    return value
+
+
 def log_parser(rl):
     actions = rl.add_subparsers(dest="action", required=True)
     actions.add_parser("add").add_argument("--kv", nargs="*", default=[])
@@ -722,6 +730,7 @@ def log_parser(rl):
     review.add_argument("--blocking", type=bounded)
     usage = actions.add_parser("usage")
     usage.add_argument("--continued", action="store_true", default=None)
+    usage.add_argument("--name", type=slice_name)
     usage.add_argument("--role", required=True, choices=["implementer", "reviewer", "planner", "orchestrator"])
     usage.add_argument("--tokens", required=True, type=bounded)
     usage.add_argument("--duration", dest="duration_s", type=bounded)
@@ -1904,9 +1913,12 @@ def snapshot(root, folder):
             shutil.copy2(index, copy)  # git compares file times with the time of the index
         env = dict(os.environ, GIT_INDEX_FILE=str(copy), GIT_OBJECT_DIRECTORY=str(objects),
                    GIT_ALTERNATE_OBJECT_DIRECTORIES=alternate)
-        sh(["git", "add", "-A"], cwd=root, env=env, check=True)
+        # Untracked files with a secret's name stay out of the stored objects.
+        secrets = [p for p in git_paths(["ls-files", "-z", "--others", "--exclude-standard"], root)
+                   if p and secret_name(Path(p).name)]
+        sh(["git", "add", "-A", "--", ":/"] + [":(top,exclude,literal)" + p for p in secrets], cwd=root, env=env, check=True)
         tree = sh(["git", "write-tree"], cwd=root, env=env, check=True).stdout.strip()
-    return tree, env
+    return tree, env, secrets
 
 
 def review_diff(a):
@@ -1923,8 +1935,8 @@ def review_diff(a):
         prior = max((int(k) for k in rounds if int(k) < a.round), default=None)
         dest = folder / f"{a.round}.diff"
         regular_path(dest)
-        tree, env = snapshot(root, folder)
-        result = dict(status="OK", round=a.round, since_round=prior, diff=None, files=[], omitted=[])
+        tree, env, secrets = snapshot(root, folder)
+        result = dict(status="OK", round=a.round, since_round=prior, diff=None, files=[], omitted=secrets)
         if prior is None:
             result["note"] = "The first review covers the whole change."
         else:
@@ -1932,7 +1944,7 @@ def review_diff(a):
             pair = [rounds[str(prior)], tree]
             names = sh(cmd + ["--name-only", "-z"] + pair, cwd=root, env=env, check=True).stdout
             for name in names.split("\0"):
-                if name:
+                if name and name not in secrets:
                     result["omitted" if secret_name(Path(name).name) else "files"].append(name)
             patch = b""
             if result["files"]:
@@ -1940,7 +1952,7 @@ def review_diff(a):
                                       capture_output=True, timeout=120)
                 if proc.returncode:
                     raise RuntimeError(os.fsdecode(proc.stderr))
-                patch = proc.stdout
+                patch = redact(os.fsdecode(proc.stdout)).encode("utf-8", "surrogateescape")
             write_atomic(dest, patch)
             result["diff"] = str(dest)
         rounds[str(a.round)] = tree

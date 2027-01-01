@@ -1,4 +1,7 @@
 import json
+import os
+import subprocess
+import time
 from test_b3 import Base
 
 
@@ -49,3 +52,41 @@ class TestReviewDiff(Base):
                     text = f.read()
                 self.assertIn("-round 1\n+round 2", text)
                 self.assertNotIn("round 0", text)
+
+    def test_secrets_stay_out(self):
+        task = json.loads(self.b3("runlog", "task", "--class", "M").stdout)["task"]
+        key = "ghp_" + "a1B2c3D4e5F6" * 3
+        (self.repo / "a/x.txt").write_text(f"token = '{key}'\n")
+        (self.repo / "server.pem").write_text("untracked secret")
+        self.b3("review-diff", "--task", task, "--round", "0")
+        (self.repo / "a/x.txt").write_text("token = load()\n")
+        result = json.loads(self.b3("review-diff", "--task", task, "--round", "1").stdout)
+        self.assertEqual((result["files"], result["omitted"]), (["a/x.txt"], ["server.pem"]))
+        with open(result["diff"]) as f:
+            text = f.read()
+        self.assertIn("+token = load()", text)
+        self.assertNotIn(key, text)
+        blob = subprocess.run(["git", "hash-object", "server.pem"], cwd=self.repo, capture_output=True, text=True).stdout.strip()
+        self.assertFalse((self.repo / ".3brains/reviews" / task / "objects" / blob[:2] / blob[2:]).exists())
+
+    def test_prune_old_tasks(self):
+        task = json.loads(self.b3("runlog", "task", "--class", "M").stdout)["task"]
+        self.b3("review-diff", "--task", task, "--round", "0")
+        reviews = self.repo / ".3brains/reviews"
+        old, fresh, outside = "t20200101T000000-abcdef", "t20200101T000000-aaaaaa", self.tmp / "outside"
+        outside.mkdir()
+        (outside / "keep").touch()
+        for name in (old, fresh, "notes"):
+            (reviews / name).mkdir()
+            (reviews / name / "rounds.json").write_text("{}")
+        link = reviews / "t20200101T000000-bbbbbb"
+        link.symlink_to(outside)
+        past = time.time() - 40 * 86400
+        for path in (reviews / old / "rounds.json", reviews / task / "rounds.json", reviews / "notes/rounds.json", outside):
+            os.utime(path, (past, past))
+        args = ("run", "codex", "--brief", str(self.tmp / "brief.md"), "--task", task)
+        self.b3(*args, extra={"B3_KEEP_RUNS_DAYS": "0"})
+        self.assertTrue((reviews / old).exists())
+        self.b3(*args)
+        self.assertEqual({p.name for p in reviews.iterdir()}, {task, fresh, "notes", link.name})
+        self.assertTrue((outside / "keep").exists())

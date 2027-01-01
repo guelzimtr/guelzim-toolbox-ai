@@ -168,7 +168,7 @@ class Integrity(Base):
 
     def test_brief_cleanup_is_registered_first(self):
         def interrupted(path, flags):
-            if path.suffix != ".brief":
+            if path.name != "brief.md":
                 return opened(path, flags)
             os.close(opened(path, flags))
             raise KeyboardInterrupt

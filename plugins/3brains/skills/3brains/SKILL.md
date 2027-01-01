@@ -27,14 +27,14 @@ Tell the user in one line that Claude is checking the repository and tools, incl
 - Run `python3 "$B3" doctor` once per session. Stop on FAIL. WARN means the matching role relies on failover; say so.
 - If agy will be used (plan, or architect role), run `python3 "$B3" setup-agy --if-needed`. The user has asked for agy to have read-only command access, so this adds the base read-only allow rules to the agy settings when they are missing (an existing file is backed up before updating), probes headless access, and is a no-op afterwards only with a passing probe marker. Tell the user in one line when it changes the settings. Report an inconclusive probe (`verified: false`) as unverified. If it reports `PROBE_FAILED`, do not run agy: show the `hint` and ask before adding `--with-readers` (it lets agy read any file, secrets included).
 - Read project instructions, git status and the test/lint commands. Protect existing uncommitted changes; never revert or overwrite them.
-- Run `python3 "$B3" limits status` and skip agents that are limited.
+- Run `python3 "$B3" limits status` for every task and skip only agents that are limited now. Never rely on a limit you remember.
 - Lite mode only. Size the task, state the class in one line:
   - **S**: single file or localized fix, no new interfaces, no security-sensitive surface. No plan, no external review.
   - **M**: several files or a new interface, no high-risk surface. Short plan, light review.
   - **L**: touches auth, crypto, secrets, network exposure, untrusted input parsing, dependencies, infra or data migrations, or spans multiple components.
   - `--fast` forces S, `--careful` forces L. If unsure, pick the lower class and escalate only on a concrete risk.
 
-After sizing, create a task id and record costs as the protocol says. A finished run is not acceptance: log the outcome only when the user accepts, rejects or reverts the change.
+After sizing, create a task id and record costs as the protocol says. Use the `planner` and `implementer` that `runlog task` prints. Claude takes over their work only after a usage limit, or for a reason recorded with `runlog route`; the `routing` gate checks that each agent took part at least once, so record a reason for any further round or slice too. A finished run is not acceptance: log the outcome only when the user accepts, rejects or reverts the change.
 
 ## Phase 1 - Plan
 

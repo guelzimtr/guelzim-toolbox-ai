@@ -127,6 +127,7 @@ python3 "$B3" gates --test-cmd "make check"
 | `secrets` | Built-in patterns, plus `gitleaks` | Always; `gitleaks` if it is installed |
 | `sast` | `semgrep` | Installed, and `B3_SEMGREP_CONFIG` is set |
 | `audit` | `pip-audit`, `npm audit`, `govulncheck` | `B3_ALLOW_NETWORK_AUDIT=1` |
+| `routing` | Checks that Codex took part in implementing a class M or L task and agy in planning a class L task, or that the agent was limited, or that a reason is recorded with `runlog route`. It does not see whether the agent finished, or who did later rounds or other slices | With `--task` |
 
 The result is JSON with `status`, `failed`, `skipped` and `results`:
 
@@ -213,7 +214,7 @@ python3 "$B3" agy-permissions apply --with-deny             # also deny push, co
 
 **Run retention defaults to 30 days.** Each run deletes older transcripts (named like `20260101T123456-a1b2c3.out` in `.3brains/runs/`) older patches in `.3brains/patches/` whose worktree is no longer tracked, and older task folders in `.3brains/reviews/`. `B3_KEEP_RUNS_DAYS` changes the number of days; `0` or a negative value keeps them all, and an invalid value means 30. A temporary `.brief` copy left by a killed run is deleted after one day, whatever the setting. The run log and your own briefs stay until you remove them.
 
-agy gets fixed headless rules and an absolute path in its prompt. It must read the complete private 0600 brief in the main checkout’s `.3brains/runs/` with its built-in viewer. The wrapper removes that copy on exit. A linked worktree needs access to that path. A 10-second `agy --help` check enables a per-session deny list through `--settings` when supported. A NOTE explains missing support or a caller-supplied `--settings` via `B3_AGY_EXTRA_ARGS`. The session rules leave user settings alone.
+agy gets fixed headless rules and an absolute path in its prompt. It must read the complete private 0600 brief with its built-in viewer. The brief is the only file in a private folder `.3brains/runs/<run id>.brief/` of the main checkout, which `--add-dir` opens to agy, so that runs from a linked worktree can read it too. The wrapper removes the folder on exit. A 10-second `agy --help` check enables `--add-dir` and a per-session deny list through `--settings` when supported. A NOTE explains missing support or a caller-supplied `--settings` via `B3_AGY_EXTRA_ARGS`. The session rules leave user settings alone.
 
 All of these are in `.3brains/` in the target repository, which git ignores:
 
@@ -259,6 +260,7 @@ Create a task after sizing. Use the returned ID in place of ID below. Full mode 
 
 ```text
 b3 runlog task --class S|M|L [--lite]
+b3 runlog route --task ID --role planner|implementer --reason user|no-code|unavailable|split|other [--detail TEXT]
 b3 run codex --brief brief.md --task ID --round 0
 b3 gates --task ID --round 0
 b3 runlog review --task ID --verdict APPROVED|APPROVED_WITH_COMMENTS|CHANGES_REQUIRED --round N [--blocking N]
@@ -268,6 +270,8 @@ b3 runlog cost
 b3 runlog summary
 b3 runlog add --kv event=failover
 ```
+
+`runlog task` prints the `planner` and `implementer` for the class and the current state of Codex and agy in `agents`. `runlog route` records that Claude took one of these roles; `other` and `unavailable` need a one-line `--detail`. The cost report counts such tasks as `claude_routes`.
 
 Both agents and gates accept optional task IDs and rounds (0–99, default 0). Unknown or malformed IDs exit 12 before execution. Other numbers are integers from 0 through 999999999999. Log Claude usage only from Agent tool reports, with optional duration in seconds. Record the user's decision when known. The last outcome wins.
 

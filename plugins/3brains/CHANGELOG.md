@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.7.1] - 2027-01-01
+
+To check when upgrading: `gates --task` now fails for a class M or L task that Claude did alone without a recorded reason.
+
+- agy: Runs from a linked worktree can read their brief again. They failed with `PERMISSION_DENIED`, and Claude planned instead. The `FIX` line no longer suggests adding rules that are already there (#40).
+- Routing: `runlog task` names the planner and implementer and shows which agents are available now, `runlog route` records why Claude took over, and the new `routing` gate checks it. Limits are checked again for every task (#41).
+- Codex: Tell it not to start 3brains inside its own run, even if the project's instructions demand it, and point out implementation runs that changed no files (#42).
+
 ## [0.7.0] - 2027-01-01
 
 To check when upgrading: finish or clean up a running split first. `split apply` now needs the state that `split create` records. For a split started by an older version, inspect the main checkout and add `--accept-main`.

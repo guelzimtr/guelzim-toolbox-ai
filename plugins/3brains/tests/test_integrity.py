@@ -495,6 +495,33 @@ exec {real} "$@"
             r = self.invoke("codex", mode="failed_banner", extra={"FAKE_STDOUT": "", "FAKE_STDERR": text})
             self.assertEqual(r.returncode, code, (text[:60], r.stdout))
 
+    def test_recorded_codex_limit(self):
+        """#33 The message of two real limits on 2026-12-29 (codex 0.180.0), word for word."""
+        text = ("ERROR: You\u2019ve hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit "
+                "https://chatgpt.com/settings/usage to purchase more credits or try again at 4:31 AM.")
+        self.addCleanup(b3.time.tzset)  # runs after the patch is undone
+        with mock.patch.dict(os.environ, {"TZ": "UTC0"}):
+            b3.time.tzset()
+            for at, secs in (((1, 18, 25), 11555), ((1, 25, 43), 11117)):
+                with mock.patch.object(b3, "now", return_value=b3.dt.datetime(2026, 12, 29, *at, tzinfo=b3.UTC)):
+                    for end in ("", "\ntokens used\n204,066\n"):
+                        r = b3.classify_run("running step\n" * 40 + text + "\n" + text + end, "", 1, False)
+                        self.assertEqual((r["kind"], r["scope"], r["reset_seconds"], r["raw"]), ("LIMIT", "daily", secs, text))
+
+    def test_limit_in_the_middle_of_a_run(self):
+        """#33 The second real limit came after Codex had changed files; its output ended with the token count."""
+        fake = self.tmp / "limited" / "codex"
+        fake.parent.mkdir()
+        fake.write_text("#!/bin/sh\necho partial > a/partial.txt\nprintf '%s\\n' \"$LIMIT\" \"$LIMIT\" 'tokens used' '204,066' >&2\nexit 1\n")
+        fake.chmod(0o755)
+        r = self.invoke("codex", "--mode", "implement", "--files", "a/",
+                        extra={"PATH": f"{fake.parent}:{self.env['PATH']}", "LIMIT": self.REAL_LIMIT})
+        self.assertEqual(r.returncode, 10, r.stdout)
+        self.assertIn("RESET_ESTIMATED: false", r.stdout)
+        self.assertIn('PARTIAL_STATE: ["a/partial.txt"]', r.stdout)
+        row = json.loads((self.repo / ".3brains/runs/runs.jsonl").read_text().splitlines()[-1])
+        self.assertEqual((row["status"], row["tokens"], row["tokens_source"]), ("LIMIT", 204066, "reported"))
+
     def test_real_limit_message_on_exit_0(self):
         for text in (self.REAL_LIMIT, self.REAL_LIMIT.replace("ERROR: ", ""), self.REAL_LIMIT.replace("\u2019", "'")):
             verdict = b3.classify_run("", text, 0, False, True)

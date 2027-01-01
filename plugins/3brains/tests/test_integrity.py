@@ -22,6 +22,109 @@ class Integrity(Base):
         self.assertIn("STATUS:", result.stdout, result.stderr)
         return result
 
+    def test_nested_ignored_credentials(self):
+        sub = self.repo / "sub"
+        self.git("init", "-q", "sub")
+        (sub / ".gitignore").write_text(".env\nnode_modules/\n")
+        self.git("add", ".", cwd=sub)
+        self.git("commit", "-qm", "base", cwd=sub)
+        for kind in ("untracked", "clean", "dirty"):
+            if kind == "clean":
+                self.git("add", "sub")
+                self.git("commit", "-qm", "link")
+            if kind == "dirty":
+                (sub / "dirty").touch()
+            check = b3.WriteCheck(self.repo, ["sub/"])
+            (sub / ".env").write_text(kind)
+            (sub / "node_modules").mkdir(exist_ok=True)
+            (sub / "node_modules/test.key").write_text(kind)
+            fields, ok, count = check.report()
+            self.assertFalse(ok)
+            self.assertEqual(json.loads(dict(fields)["SCOPE_VIOLATION"]), ["sub/.env"])
+            self.assertEqual(count, 1)
+
+    def test_broken_nested_repository(self):
+        """An empty or dangling .git must not stop a run."""
+        for name in ("empty", "dangling"):
+            self.git("init", "-q", name)
+            (self.repo / name / "f").touch()
+            self.git("add", ".", cwd=self.repo / name)
+            self.git("commit", "-qm", "base", cwd=self.repo / name)
+            self.git("add", name)
+        self.git("commit", "-qm", "links")
+        b3.shutil.rmtree(self.repo / "empty/.git")
+        (self.repo / "empty/.git").mkdir()
+        b3.shutil.rmtree(self.repo / "dangling/.git")
+        (self.repo / "dangling/.git").write_text("gitdir: /nowhere\n")
+        self.assertEqual(set(b3.ignored_credentials(self.repo)), set())
+
+    def test_ignored_metadata(self):
+        (self.repo / ".gitignore").write_text("out/\n")
+        out = self.repo / "out"
+        out.mkdir()
+        for name in ("edit", "gone"):
+            (out / name).touch()
+        check = b3.WriteCheck(self.repo, [], True)
+        saved = json.loads(json.dumps(vars(check)))
+        (out / "edit").write_text("hidden")
+        (out / "gone").unlink()
+        (out / "new").touch()
+        for folder in ("node_modules", ".pytest_cache", "x.egg-info", ".3brains"):
+            (out / folder).mkdir()
+            (out / folder / "file").touch()
+        fields, ok, count = b3.WriteCheck.restore(saved).report()
+        self.assertEqual((ok, count), (True, 0))
+        self.assertEqual(json.loads(dict(fields)["IGNORED_CHANGED"]), ["out/edit", "out/gone", "out/new"])
+        with mock.patch.object(b3, "IGNORED_LIMIT", 1):
+            fields, ok, count = check.report()
+            self.assertIn("NOTE", dict(fields))
+            self.assertEqual(json.loads(dict(fields)["IGNORED_CHANGED"]), ["out/edit"])
+        with self.assertRaises(ValueError):
+            b3.WriteCheck.restore(dict(saved, ignored=[]))
+        del saved["ignored"]
+        self.assertTrue(b3.WriteCheck.restore(saved).report()[1])
+
+    def test_ignored_unreadable_folder(self):
+        (self.repo / ".gitignore").write_text("out/\n")
+        (self.repo / "out/closed").mkdir(parents=True)
+        scandir = os.scandir
+
+        def denied(path):
+            if str(path).endswith("closed"):
+                raise PermissionError(13, "denied")
+            return scandir(path)
+
+        with mock.patch.object(b3.os, "scandir", denied):
+            check = b3.WriteCheck(self.repo, [], True)
+            (self.repo / "out/new").touch()
+            fields = dict(check.report()[0])
+        self.assertIn("out/closed", check.ignored["files"])
+        lstat = b3.Path.lstat
+
+        def unreachable(path):
+            if path.name == "new":
+                raise PermissionError(13, "denied")
+            return lstat(path)
+
+        with mock.patch.object(b3.Path, "lstat", unreachable):
+            self.assertEqual(set(b3.ignored_snapshot(self.repo, {})["files"]), set())
+        self.assertEqual(json.loads(fields["IGNORED_CHANGED"]), ["out/new"])
+
+    def test_ignored_listing_notes(self):
+        (self.repo / ".gitignore").write_text("*.tmp\n")
+        check = b3.WriteCheck(self.repo, [], True)
+        for i in range(51):
+            (self.repo / f"{i}.tmp").touch()
+        fields, ok, count = check.report()
+        self.assertEqual((ok, count), (True, 0))
+        self.assertEqual(len(json.loads(dict(fields)["IGNORED_CHANGED"])), 50)
+        self.assertIn("51", dict(fields)["NOTE"])
+        with mock.patch.object(b3, "ignored_snapshot", return_value=dict(files={}, cut=False, error=True)):
+            fields, ok, count = check.report()
+            self.assertEqual((ok, count), (True, 0))
+            self.assertIn("NOTE", dict(fields))
+            self.assertNotIn("IGNORED_CHANGED", dict(fields))
+
     def test_read_only(self):
         for agent, path in (("agy", "a/x.txt"), ("codex", "new"), ("agy", "b/y.txt")):
             if path.startswith("b/"):

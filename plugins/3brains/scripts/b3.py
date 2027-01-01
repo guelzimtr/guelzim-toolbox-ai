@@ -34,7 +34,7 @@ except ImportError:
     fcntl = None
 
 UTC = dt.timezone.utc
-VERSION = "0.7.1"
+VERSION = "0.8.0"
 
 EXIT_OK, EXIT_REFUSED, EXIT_LIMIT, EXIT_TRANSIENT, EXIT_ERROR, EXIT_SCOPE, EXIT_CONFLICT, EXIT_PERMISSION, EXIT_INCOMPLETE = 0, 3, 10, 11, 12, 13, 14, 15, 16
 
@@ -872,12 +872,34 @@ DEPENDENCY_DIRS = {"node_modules", ".venv", "venv", "site-packages", "vendor", "
 KEY_FILE = re.compile(r"(?i)\.(?:pem|key|p12|pfx)$|(?:^|/)id_(?:rsa|ed25519)[^/]*$")
 
 
-def protected_snapshot(root):
+def ignored_credentials(root, depth=0, prefix=""):
     globs = [":(glob,icase)**/" + g for g in SECRET_BASENAMES + ["credentials", "credentials.*"]]
     ignored = git_paths(["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--",
                          *globs, ":(exclude,glob)**/.3brains/**"], root)
-    result = {p: fingerprint(root / p) for p in ignored if p and secret_name(Path(p).name)
-              and not (DEPENDENCY_DIRS.intersection(Path(p).parts[:-1]) and KEY_FILE.search(p))}
+    result = {prefix + p: fingerprint(root / p) for p in ignored if p and secret_name(Path(p).name)
+              and not (DEPENDENCY_DIRS.intersection(Path(prefix + p).parts[:-1]) and KEY_FILE.search(p))}
+    if depth < NESTED_DEPTH:
+        children = {line.partition("\t")[2] for line in git_paths(["ls-files", "--stage", "-z"], root)
+                    if line.startswith("160000 ")}
+        children.update(p[:-1] for p in git_paths(["ls-files", "--others", "--exclude-standard", "-z"], root)
+                        if p.endswith("/"))
+        for rel in sorted(children):
+            path = root
+            for component in Path(rel).parts:
+                path /= component
+                if path.is_symlink() or not path.is_dir() or component == ".3brains":
+                    break
+            else:
+                marker = path / ".git"
+                # an empty or broken .git belongs to no repository of its own
+                if (not marker.is_symlink() and (marker.is_file() or marker.is_dir())
+                        and sh(["git", "rev-parse", "--show-prefix"], cwd=path, timeout=20).stdout == "\n"):
+                    result.update(ignored_credentials(path, depth + 1, prefix + rel + "/"))
+    return result
+
+
+def protected_snapshot(root):
+    result = ignored_credentials(root)
     common, local = sh(["git", "rev-parse", "--path-format=absolute", "--git-common-dir", "--git-dir"],
                        cwd=root, check=True, timeout=20).stdout.splitlines()
     hooks = sh(["git", "config", "--path", "--get", "core.hooksPath"], cwd=root, timeout=20)
@@ -920,6 +942,69 @@ EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 SNAPSHOT_ERRORS = (RuntimeError, OSError, subprocess.TimeoutExpired)
 
 
+IGNORED_SKIP = DEPENDENCY_DIRS | {".git", ".3brains", "__pycache__", ".pytest_cache", ".mypy_cache",
+                                  ".ruff_cache", ".tox", ".nox", ".cache", ".next", ".nuxt", ".gradle"}
+IGNORED_LIMIT = 2000
+
+
+def ignored_snapshot(root, protected):
+    """A sorted prefix. On truncation only names through the last visited file are comparable."""
+    deadline = time.monotonic() + 1.5
+    files = {}
+    try:
+        listing = subprocess.run(["git", "ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory"],
+                                 cwd=root, capture_output=True, timeout=1.5)
+        if listing.returncode:
+            raise RuntimeError("ignored file listing failed")
+        entries = sorted(Path(p) for p in os.fsdecode(listing.stdout).split("\0") if p)
+        pending = list(reversed(entries))
+        while pending:
+            if len(files) >= IGNORED_LIMIT or time.monotonic() >= deadline:
+                return dict(files=files, cut=True)
+            rel = pending.pop()
+            if any(p in IGNORED_SKIP or p.endswith(".egg-info") for p in rel.parts) or str(rel) in protected:
+                continue
+            path, children, info = root / rel, None, None
+            try:
+                info = path.lstat()
+                if stat.S_ISDIR(info.st_mode):
+                    with os.scandir(path) as directory:
+                        children = []
+                        for entry in directory:
+                            if time.monotonic() >= deadline:
+                                return dict(files=files, cut=True)
+                            children.append(entry.name)
+            except FileNotFoundError:
+                continue  # deleted during the scan
+            except PermissionError:
+                children = None  # an unreadable folder counts as one entry
+                if info is None:
+                    continue  # inside a folder that cannot be entered
+            if children is None:
+                files[str(rel)] = [info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
+            else:
+                pending.extend(rel / name for name in sorted(children, reverse=True))
+        return dict(files=files, cut=False)
+    except SNAPSHOT_ERRORS + (UnicodeError, ValueError):
+        return dict(files={}, cut=False, error=True)
+
+
+def ignored_fields(before, after):
+    if before.get("error") or after.get("error"):
+        return [("NOTE", "ignored file scan failed")]
+    names = changed_paths(before["files"], after["files"])
+    notes = []
+    for scan in (before, after):
+        if scan["cut"]:
+            last = max((Path(p).parts for p in scan["files"]), default=())
+            names = [p for p in names if Path(p).parts <= last]
+    if before["cut"] or after["cut"]:
+        notes.append(("NOTE", "ignored file scan cut short"))
+    if len(names) > 50:
+        notes.append(("NOTE", f"{len(names)} ignored files changed"))
+    return ([("IGNORED_CHANGED", json.dumps(names[:50]))] if names else []) + notes
+
+
 class WriteCheck:
     """Compare Git, refs, working tree and sensitive paths across an agent call."""
 
@@ -928,6 +1013,7 @@ class WriteCheck:
         self.protected = protected_snapshot(Path(self.cwd))
         self.head, self.refs, self.before = self._head(), self._refs(), dirty_snapshot(self.cwd)
         self.fetched = self._fetch_heads()
+        self.ignored = ignored_snapshot(Path(self.cwd), self.protected)
 
     def _fetch_heads(self):
         common = Path(sh(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
@@ -942,6 +1028,14 @@ class WriteCheck:
         check.head, check.before, check.protected = saved["head"], saved["before"], saved["protected"]
         check.refs = saved["refs"]
         check.fetched = saved.get("fetched")
+        if "ignored" in saved:
+            scan = check.ignored = saved["ignored"]
+            if (not isinstance(scan, dict) or type(scan.get("cut")) is not bool
+                    or type(scan.get("error", False)) is not bool or not isinstance(scan.get("files"), dict)
+                    or len(scan["files"]) > 2000 or set(scan) - {"error", "cut", "files"}
+                    or not all(isinstance(p, str) and isinstance(meta, list) and len(meta) == 4
+                               and all(type(n) is int for n in meta) for p, meta in scan["files"].items())):
+                raise ValueError("invalid ignored baseline")
         if "fetched" in saved and (not isinstance(check.fetched, dict)
                                    or not all(type(t) is int for t in check.fetched.values())):
             raise ValueError("invalid fetch baseline")
@@ -995,7 +1089,8 @@ class WriteCheck:
     def changed(self):
         """(changed paths, HEAD move or "", moved refs). A commit made during the run cannot hide its files."""
         paths, head, moved = set(changed_paths(self.before, dirty_snapshot(self.cwd))), self._head(), ""
-        self.forbidden = changed_paths(self.protected, protected_snapshot(Path(self.cwd)))
+        self.current_protected = protected_snapshot(Path(self.cwd))
+        self.forbidden = changed_paths(self.protected, self.current_protected)
         paths.update(self.forbidden)
         if head != self.head:
             moved = f"{' '.join(self.head)} -> {' '.join(head)}"
@@ -1024,6 +1119,8 @@ class WriteCheck:
             fields.extend([("NEW_TAGS", json.dumps(self.new_tags)), ("NOTE", "a fetch during the run brought new tags")])
         if self.read_only and (bad or moved or refs):
             fields.append(("NOTE", "read-only run changed state; another program may have made the change"))
+        if hasattr(self, "ignored"):
+            fields.extend(ignored_fields(self.ignored, ignored_snapshot(Path(self.cwd), self.current_protected)))
         return fields, not (bad or moved or refs), len(paths)
 
 

@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.8.0] - 2027-01-01
+
+To check when upgrading: a changed `.env` or other ignored credential inside a submodule or nested repository now fails the scope check.
+
+- Guard: Words such as `hash`, `PATH` or `shopt` in the arguments of `echo`, `printf`, `grep`, `rg`, `git commit`, `git log` and `git grep` are no longer taken for commands, as long as the call holds only other simple commands such as `cd`, `cat` and `touch` (#35).
+- Guard: Accept `rm`, `touch`, `chmod` and `sed -i` behind `git ls-files | xargs`, after checking every listed file (#9).
+- Scope check: Find ignored credentials in submodules and nested repositories, and list other changed ignored files as `IGNORED_CHANGED` (#12).
+- Tests cover the two real Codex usage limits seen so far (#33).
+
 ## [0.7.1] - 2027-01-01
 
 To check when upgrading: `gates --task` now fails for a class M or L task that Claude did alone without a recorded reason.

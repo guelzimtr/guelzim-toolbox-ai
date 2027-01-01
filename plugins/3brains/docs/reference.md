@@ -81,6 +81,7 @@ Other fields:
 | `SCOPE_VIOLATION` | The changed files that are outside the scope |
 | `HEAD_MOVED` | The branch or commit changed |
 | `REFS_MOVED` | Names of the branches, tags or stash that were created, moved or deleted |
+| `IGNORED_CHANGED` | Ignored files that changed, for information only. See [Scope](#scope) |
 | `SCOPE_CHECK: UNVERIFIED` | The changes could not be checked, for the reason given, or the run was interrupted. Edits may exist: inspect the working tree |
 | `DETACHED_PROCESS` | A process from the run may still be running and writing |
 | `RESET_ESTIMATED: true` | `RESET_AT` is a default, not a time given by the provider |
@@ -104,9 +105,9 @@ Every agent run checks the working tree, including previously dirty files, stage
 
 The report lists paths and ref names, never contents. Another process, or a commit of your own during the run, can cause a violation. A `git fetch` during the run does not: tags it brought are listed as `NEW_TAGS`, without a violation. A tag counts as fetched if a fetch ran in the meantime and it was listed there or points to a commit on a remote branch. A tag made by hand on such a commit, during a run with a fetch, looks the same, and so does one fetched from a copy of the repository. Check `NEW_TAGS`; `split` reports it as `new_tags`. Inspect the diff before retrying.
 
-Ignored names include `.env` and its variants except example, sample, template and dist, extensionless credentials and credentials data files, key files and protected rc files. Ignored key and certificate files (`*.pem`, `*.key`, `*.p12`, `*.pfx`, `id_rsa*`, `id_ed25519*`) inside `node_modules`, `.venv`, `venv`, `site-packages`, `vendor` or `target` do not count, because installed packages contain them. Other ignored files and ignored runtime state under `.3brains/` escape this check.
+Ignored names include `.env` and its variants except example, sample, template and dist, extensionless credentials and credentials data files, key files and protected rc files. Ignored key and certificate files (`*.pem`, `*.key`, `*.p12`, `*.pfx`, `id_rsa*`, `id_ed25519*`) inside `node_modules`, `.venv`, `venv`, `site-packages`, `vendor` or `target` do not count, because installed packages contain them. The same names count in submodules and untracked nested repositories, up to four levels deep, but not in a repository inside an ignored folder: its files only appear in the list below. Other ignored files never fail the check: changed ones are listed as `IGNORED_CHANGED`, by name only. That list leaves out dependency and cache folders and `.3brains/`, shows at most 50 names and looks at no more than 2000 files or 1.5 seconds. A `NOTE` says when it was cut short or failed.
 
-A dirty submodule or an untracked nested repository is reported as one path when its commit or its changed files differ. Large ones are compared in part by file size and time, and ignored files inside them are not checked. Snapshots cannot attribute changes or catch edits undone between checks, delayed writes, or deliberate tampering with the checker. They never roll back edits.
+A dirty submodule or an untracked nested repository is reported as one path when its commit or its changed files differ. Large ones are compared in part by file size and time, so a change that keeps both is missed there. Comparing two snapshots cannot solve three things: edits undone before the check, writes that happen after it, and deliberate tampering with the checker. It also cannot tell who made a change. They never roll back edits.
 
 Writing runs and scope start renew an active guard using its original duration (four hours for older state), preserving longer expiry, commit permission and roots. `GUARD` reports active, off, expired or unsafe. Only an active guard is renewed.
 

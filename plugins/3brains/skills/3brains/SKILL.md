@@ -65,8 +65,8 @@ Tell the user in one line that Claude is running the gates and who is reviewing 
 
 Tell the user in one line which implementer is addressing the blocking findings, or that remediation is unnecessary.
 
-- Send blocking findings and failed gates to the implementer that owns the affected files (`MODE: remediate`), single writer, then re-check only those findings (`MODE: focused`).
-- Full: maximum three cycles. Lite: one cycle. Then stop and report unresolved findings. Apply the escalation rule from the protocol on a failed cycle.
+- Send blocking findings and failed gates to the implementer that owns the affected files (`MODE: remediate`), single writer, then have a new reviewer re-check only those findings and the `review-diff` (`MODE: focused`).
+- Full: maximum three cycles. Lite: one cycle. `b3` refuses further rounds. Then stop and report unresolved findings. Apply the escalation rule from the protocol on a failed cycle.
 
 ## Phase 5 - Validate
 

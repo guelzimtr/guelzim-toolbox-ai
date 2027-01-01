@@ -14,8 +14,8 @@ The brief may begin with header lines.
 - `EFFORT: low|medium|high` (default `medium`)
 - `CLASS: S|M|L`
 - `MODE: full|focused` (`focused` = re-check only the listed prior findings plus anything the fix touched)
-- `PRIOR_FINDINGS:` list, for focused re-reviews
-- `FILES:` changed files; `DIFF:` relevant diffs; `TESTS:` test results; `PLAN:` approved plan
+- `PRIOR_FINDINGS:` list, for focused re-reviews. You may not have seen the earlier review: check each finding against the current code
+- `FILES:` changed files; `DIFF:` relevant diffs, or the path of a diff file to read; `TESTS:` test results; `PLAN:` approved plan
 - `AUTHOR:` who wrote the code: `codex`, `claude` or `both`. Include any limit failover that occurred (e.g. `codex, resumed by claude after limit`).
 - `CONTRACT:` shared interfaces between slices, present when the change was split across implementers.
 - `GATES:` JSON output of `b3.py gates` (tests, lint, secret scan, SAST, audit). Treat failed gates as evidence, skipped gates as unknown, and do not re-run them.

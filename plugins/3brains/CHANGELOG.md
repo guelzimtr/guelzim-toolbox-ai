@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.6.0] - 2027-01-01
+
+To check when upgrading: the lint gate now finds Python and shell files in subfolders, so a project whose lint was skipped before can fail it.
+
+- Review rounds: `b3` refuses work above the limit of a task, three rework rounds or one in lite mode. `runlog extend` allows more after the user agrees (#29).
+- Later reviews: New `review-diff` writes what changed since the last review. The protocol starts a new reviewer with the open findings and that diff instead of continuing the old one (#26).
+- Cost: `runlog usage --continued` counts a continued agent once, and `runlog cost` separates first and later reviews (#30, #26).
+- Lint gate: Find files through Git, skip dependency folders, and say why no linter ran (#31).
+
 ## [0.5.0] - 2027-01-01
 
 To check when upgrading: with the guard on, a wildcard in Bash no longer matches hidden files unless it starts with a dot, so `cat *` passes where a `.env` exists.

@@ -10,7 +10,7 @@ Claude directs the run by following the [protocol](../skills/3brains/references/
 2. **Plan.** Claude writes a brief with the objective and file scope, and agy replies with a plan. Claude challenges the plan and trims it if needed. In lite mode, small tasks skip this step and Claude plans medium ones.
 3. **Implement.** Claude turns the guard on and hands the brief to Codex or to a Claude agent. In a split run, both work at the same time in separate worktrees.
 4. **Gates and review.** Claude runs the tests, lint and security checks on the merged result. The reviewer gets the diff and the gate results. It answers `APPROVED`, `APPROVED_WITH_COMMENTS` or `CHANGES_REQUIRED`.
-5. **Remediate and validate.** Blocking findings and failed gates go back to the implementer, once in lite mode and up to three times in full mode. Claude then runs the gates again, checks the acceptance criteria and turns the guard off.
+5. **Remediate and validate.** Blocking findings and failed gates go back to the implementer, once in lite mode and up to three times in full mode. `b3` refuses further rounds until you agree to them. A new reviewer then checks only the open findings and what changed since the last review. Claude then runs the gates again, checks the acceptance criteria and turns the guard off.
 6. **Report.** Claude reports what changed, who did it, what was checked or skipped, the remaining risks and how to undo it.
 
 ## What happens around each agent call

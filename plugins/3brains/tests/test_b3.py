@@ -857,5 +857,26 @@ class TestRelease(unittest.TestCase):
         self.assertEqual(check_release.check(), [])
 
 
+
+class TestLintFiles(Base):
+    def test_nested(self):
+        for name in ("ruff", "shellcheck"):
+            tool = self.tmp / name
+            tool.write_text('#!/bin/sh\necho "$@" >> "$FAKE_LOG"\n')
+            tool.chmod(0o755)
+        for name in ("a/code.py", "-script.sh", "vendor/skip.sh"):
+            path = self.repo / name
+            path.parent.mkdir(exist_ok=True)
+            path.touch()
+        self.b3("gates", "--only", "lint", extra={"PATH": str(self.tmp) + ":" + self.env["PATH"]})
+        self.assertEqual(self.calls(), ["check", ".", str(self.repo / "-script.sh")])
+        for path, detail in ((self.tmp / "none", "no files for a supported linter"),
+                             (self.repo, "ruff is not installed (Python files found); shellcheck is not installed (shell files found)")):
+            path.mkdir(exist_ok=True)
+            with mock.patch.object(b3.shutil, "which", return_value=None), mock.patch("builtins.print") as out:
+                b3.main(["gates", "--only", "lint", "--workdir", str(path)])
+            self.assertEqual(json.loads(out.call_args[0][0])["results"][0]["detail"], detail)
+
+
 if __name__ == "__main__":
     unittest.main()

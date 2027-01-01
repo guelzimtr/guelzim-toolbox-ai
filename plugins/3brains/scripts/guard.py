@@ -1112,7 +1112,7 @@ TOPLEVEL = re.compile(r"\$\(\s*git\s+rev-parse\s+--show-toplevel\s*\)")
 GIT_ENV = {"GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_CEILING_DIRECTORIES", "GIT_DISCOVERY_ACROSS_FILESYSTEM",
            "GIT_IMPLICIT_WORK_TREE", "GIT_PREFIX", "GIT_NAMESPACE", "GIT_OBJECT_DIRECTORY", "GIT_INDEX_FILE"}
 GIT_TAINT = re.compile(r"GIT_\w+\+?=|\b(?:" + "|".join(sorted(GIT_ENV)) +
-                       r"|GIT_CONFIG\w*)\b|\bgit\s*\(\s*\)|\bfunction\s+git\b|\balias\s+[^;\n]*\bgit=")
+                       r"|GIT_CONFIG\w*)\b|(?<![$\w{])PATH\b|\bhash\s+-|\bgit\s*\(\s*\)|\bfunction\s+git\b|\balias\s+[^;\n]*\bgit=")
 
 
 def check_shell(cmd, cwd, cfg, depth=0, state=None):
@@ -1679,11 +1679,12 @@ def inspect_find(args, cwd, cfg, depth):
                     folder_depth = len(folder.relative_to(base).parts)
                     probes = [("", kind)]
                     if kind != "f":
-                        probes.extend([("hooks", "d"), ("config", "f"), ("hooks/pre-commit", "f")])
+                        # Contents can be of any type, symlinks included.
+                        probes.extend([("hooks", None), ("hooks/pre-commit", None)])
                         levels = max(3, options["-mindepth"] - folder_depth)
                         if folder_depth + levels <= options["-maxdepth"]:
                             deep = "a/" * (min(levels, MAX_FIND_LEVELS) - 1)
-                            probes.extend([(deep + "b", "d"), (deep + "c", "f")])
+                            probes.append((deep + "b", None))
                     for suffix, filetype in probes:
                         probe = folder / suffix
                         if find_reaches(tree, options, index, printed, probe.relative_to(base).parts, folder_depth, filetype):
@@ -1834,6 +1835,19 @@ def shell_options(text, cfg):
         cfg["git_unknown"] = cfg["retry"] = True
 
 
+def computed_options(words, cfg):
+    """An option of shopt, setopt or a shell that is only known after expansion may turn on hidden matches."""
+    previous, seen = "", ""
+    for word in words:
+        name = os.path.basename(word)
+        if seen and re.search(r"[{$`*?\[]", word) and (seen != "shell" or re.fullmatch(r"[-+]\w*[oO]", previous)):
+            if not cfg["dots"]:
+                cfg["dots"] = cfg["retry"] = True
+            return
+        seen = "option" if name in ("shopt", "setopt") else seen or ("shell" if name in SHELLS else "")
+        previous = word
+
+
 def toplevel(cwd):
     if "$" in str(cwd) or not os.path.isabs(cwd):
         return None
@@ -1971,6 +1985,7 @@ def parse_shell(cmd, cwd, cfg, depth, state=None):
                         value.mask = MKTEMP.sub(lambda m: temporary(m, cwd), expand_mask(mask))
                 expanded.append((value, op, scripts, quoted))
             words, targets, inputs, docs, here_strings = redirects(expanded)
+            computed_options(words, cfg)
             for source in inputs:
                 denied = check_path(source, cwd, cfg, True, read=True)
                 if denied:

@@ -1143,10 +1143,13 @@ class TestGuardTables(Base):
                                 "shopt -s dot''glob; cat app/*", "bash -O dotglob -c 'cat app/*'", "GLOBIGNORE=x; cat app/*",
                                 "setopt GLOB_DOTS; cat app/*", "setopt globdots; cat app/*", "cat app/*(D)",
                                 "eval 'cat app/*'; shopt -s dot''glob", "bash -c \"shopt -s dot''glob\"; cat app/*",
+                                "shopt -s dotglo{b,b}; cat app/*", "cat app/*; builtin shopt -s dotglo{b,b}",
+                                'shopt -s "$option"; cat app/*', "bash -O dotglo{b,} -c 'cat app/*'",
                                 "cat {app/.*,a/*}", "cat app/*; echo BASHOPTS", "shopt -s dotglob; cat app/[.]env"],
                     self.ROOT: ["rm -rf " + p for p in ("*", "./*", "?*", "*/", "*/*", "*/.", "{*,x}", "[!.]*")] +
                                ["mv ./* /tmp/x"], "protected path": ["rm -rf .[^.]*"]},
-                   ["cat app/*", "cat app/[.]env", "grep x app/*", "mv app/* .", 'cat "$PWD"/app/*', "rm -rf build/*", "cat *"])
+                   ["cat app/*", "cat app/[.]env", "grep x app/*", "mv app/* .", 'cat "$PWD"/app/*', "rm -rf build/*", "cat *",
+                    "shopt -s nullglob; cat app/*", "bash -c 'cat app/*' x{a,b}", "set -- app/*; cat app/*"])
         for env in ({"GLOBIGNORE": "x"}, {"BASHOPTS": "extglob:dotglob"}):
             with mock.patch.dict(os.environ, env):
                 self.table({self.READ: ["cat app/*", "bash -c 'cat app/*'"]})
@@ -1183,8 +1186,9 @@ class TestGuardTables(Base):
         self.table({"cannot verify": ["read GIT_WORK_TREE <<< /etc; export GIT_WORK_TREE; cd " + top + " && touch x",
                                       "for GIT_WORK_TREE in /etc; do export GIT_WORK_TREE; " + cmd + "; done",
                                       "git() { echo /etc; }; cd " + top + " && touch x", "alias git=foo; " + cmd,
-                                      "read GIT_CONFIG_COUNT; " + cmd]},
-                   ["GIT_PAGER=cat git log"])
+                                      "read GIT_CONFIG_COUNT; " + cmd, "PATH=/tmp/bin:$PATH; " + cmd, "export PATH=/tmp/bin; " + cmd,
+                                      "read PATH; " + cmd, "PA''TH=/tmp/bin; " + cmd, "hash -p /tmp/git git; " + cmd]},
+                   ["GIT_PAGER=cat git log", "echo $PATH ${PATH}; " + cmd, "MY_PATH=x; " + cmd])
 
     def test_find_groups_and_depth(self):
         edit = "-type f -exec sed -i s/a/b/ {} +"
@@ -1201,6 +1205,15 @@ class TestGuardTables(Base):
             [r'read p; find . \( -path "$p" -o -type l \) -exec sed -i s/a/b/ {} +']},
                    ["find . -mindepth 2 -maxdepth 1 " + edit, "for d in 1 2 3; do find . -maxdepth $d -type f | wc -l; done",
                     "find . -false " + edit, "find . -xdev " + prune + edit, "find . -true -mount -noleaf -daystart -follow " + prune + edit])
+
+    def test_find_other_file_types(self):
+        link = self.repo / ".git/hooks/pre-commit"
+        link.parent.mkdir(exist_ok=True)
+        link.symlink_to("/missing")
+        skip = " -not -path './.git/*' -not -path './.3brains/*'"
+        self.table({self.WRITE: ["find . -type l -exec touch -h {} +", "find . -type p -exec chmod 600 {} +",
+                                 "find . ! -type f ! -type d -exec touch -h {} +"]},
+                   ["find . -type l" + skip + " -exec touch -h {} +", "find . -type l -exec ls -l {} +"])
 
     def test_find_action_reach(self):
         edit = "-type f -exec sed -i s/a/b/ {} +"

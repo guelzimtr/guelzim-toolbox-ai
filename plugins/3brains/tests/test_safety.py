@@ -338,8 +338,46 @@ class TestSplitSafety(Base):
                 r = self.b3("split", *args)
                 self.assertEqual(r.returncode, 12)
                 self.assertIn("--accept-main", json.loads(r.stdout)["error"])
+        path.write_text("{broken")
+        for args in (("create", "--slices", "a"), ("apply", "--accept-main")):
+            r = self.b3("split", *args)
+            self.assertEqual(r.returncode, 12)
+            self.assertIn("delete this file by hand", json.loads(r.stdout)["error"])
+        for _ in range(2):
+            r = self.b3("split", "clean")
+            self.assertEqual(r.returncode, 0)
+            self.assertEqual(json.loads(r.stdout)["status"], "CLEANED")
+            self.assertIn("not removed", r.stderr)
         path.unlink()
         self.assertEqual(self.b3("split", "clean").returncode, 0)
+
+    def test_main_with_conflict(self):
+        self.git("checkout", "-qb", "other")
+        (self.repo / "b/y.txt").write_text("other\n")
+        self.git("commit", "-qam", "other")
+        self.git("checkout", "-q", "main")
+        (self.repo / "b/y.txt").write_text("main\n")
+        self.git("commit", "-qam", "main")
+        subprocess.run(["git", "merge", "other"], cwd=self.repo, env=self.env, capture_output=True)
+        self.assertIn("UU b/y.txt", self.git("status", "--short").stdout)
+        self.create("a")
+        self.assertEqual(self.b3("split", "apply").returncode, 0)
+        (self.repo / "b/y.txt").write_text("resolved\n")
+        self.assertEqual(self.b3("split", "apply").returncode, 13)
+
+    def test_main_reports_fetched_tags(self):
+        remote = self.tmp / "remote.git"
+        self.git("clone", "--bare", ".", str(remote))
+        self.git("remote", "add", "origin", str(remote))
+        self.create("a")
+        self.git("tag", "v1", cwd=remote)
+        self.git("fetch", "origin")
+        for args in (("create", "--slices", "a"), ("apply",)):
+            r = self.b3("split", *args)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertEqual(json.loads(r.stdout)["new_tags"], ["refs/tags/v1"])
+        (self.repo / "stray").touch()
+        self.assertEqual(json.loads(self.b3("split", "apply").stdout)["new_tags"], ["refs/tags/v1"])
 
     def test_apply_skips_already_applied_and_empty(self):
         self.create("a", "b", "empty")

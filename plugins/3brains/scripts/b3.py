@@ -949,7 +949,7 @@ class WriteCheck:
             fetched = True
             for line in os.fsdecode(read_bytes(Path(path))).split("\n"):
                 match = re.match(r"([0-9a-f]+)\t[^\t]*\ttag '(.+)' of ", line)
-                if match:
+                if match and not line.endswith(" of ."):  # a fetch from the repository itself proves nothing
                     listed.add(("refs/tags/" + match[2], match[1]))
         if not fetched:
             return []
@@ -1550,14 +1550,15 @@ def split_error(reason):
     return EXIT_ERROR
 
 
-def check_main(root, scopes):
+def check_main(root, scopes, tags):
+    """EXIT_OK, or the exit code after printing why the main checkout is not as recorded. Adds fetched tags to tags."""
     if MAIN_SCOPE not in scopes:
         return split_error("no baseline of the main checkout: inspect it, then repeat with --accept-main")
     try:
         check = WriteCheck.restore(scopes[MAIN_SCOPE])
         if (check.cwd != str(root) or check.scope or not check.read_only
                 or not all(isinstance(v, str) for v in check.refs.values())
-                or not all(isinstance(v, list) and len(v) in (2, 3) for v in check.before.values())):
+                or not all(isinstance(v, list) and len(v) >= 2 for v in check.before.values())):
             raise ValueError("invalid main scope")
     except (KeyError, TypeError, ValueError):
         return split_error("invalid baseline of the main checkout: inspect it, then repeat with --accept-main")
@@ -1565,16 +1566,17 @@ def check_main(root, scopes):
     data = dict(fields)
     if ok is None:
         return split_error(data["SCOPE_CHECK"])
+    tags.extend(json.loads(data.get("NEW_TAGS", "[]")))
     if not ok:
         print(json.dumps({"status": "MAIN_CHANGED", "changed_files": json.loads(data["CHANGED_FILES"]),
-                          "head_moved": data.get("HEAD_MOVED", ""), "refs_moved": json.loads(data.get("REFS_MOVED", "[]")),
+                          "head_moved": data.get("HEAD_MOVED", ""), "refs_moved": json.loads(data.get("REFS_MOVED", "[]")), "new_tags": tags,
                           "error": "the main checkout changed since split create or the last apply: "
                                    "inspect it, then repeat with --accept-main if the change is intended"}))
         return EXIT_SCOPE
     return EXIT_OK
 
 
-def split_create(a, root, manifest, mf, registered, scopes):
+def split_create(a, root, manifest, mf, registered, scopes, tags=()):
     if not a.slices or len(set(a.slices)) != len(a.slices):
         raise ValueError("create requires at least one slice and no duplicates")
     head = worktree_head(root)
@@ -1616,7 +1618,7 @@ def split_create(a, root, manifest, mf, registered, scopes):
             if verified_worktree(root, path, registered):
                 sh(["git", "worktree", "remove", "--force", str(path)], cwd=root)
         raise
-    print(json.dumps({"worktrees": res, "reused": reused, "main_dirty": dirty,
+    print(json.dumps({"worktrees": res, "reused": reused, "main_dirty": dirty, "new_tags": list(tags),
                       "warning": "worktrees start from HEAD; uncommitted changes in main are not included" if dirty else ""}, indent=2))
     return EXIT_OK
 
@@ -1665,7 +1667,7 @@ def patch_paths(patch, root):
     return paths
 
 
-def split_apply(a, root, manifest, path, scopes):
+def split_apply(a, root, manifest, path, scopes, tags=()):
     seen, overlap, patches = set(), set(), []
     for name in a.patches:
         patch = read_input(Path(name))
@@ -1705,7 +1707,7 @@ def split_apply(a, root, manifest, path, scopes):
                 return split_error("patches ARE applied but the new state could not be saved: " + error_line(e))
             raise
     print(json.dumps({"status": "ALREADY_APPLIED" if not remaining else "APPLIED",
-                      "patches": [name for name, _ in remaining], "skipped": skipped}))
+                      "patches": [name for name, _ in remaining], "skipped": skipped, "new_tags": list(tags)}))
     return EXIT_OK
 
 
@@ -1754,10 +1756,13 @@ def split_clean(a, root, manifest, mf, registered):
         removed.append(name)
     if not manifest:
         path = mf.parent / "scopes.json"
-        scopes = read_state_json(path, {})
-        if isinstance(scopes, dict) and MAIN_SCOPE in scopes:
-            del scopes[MAIN_SCOPE]
-            write_json_atomic(path, scopes)
+        try:
+            scopes = read_state_json(path, {})
+            if isinstance(scopes, dict) and MAIN_SCOPE in scopes:
+                del scopes[MAIN_SCOPE]
+                write_json_atomic(path, scopes)
+        except (OSError, ValueError) as e:
+            print(f"the recorded state of the main checkout was not removed: {error_line(e)}", file=sys.stderr)
     print(json.dumps({"status": "CLEANED", "slices": removed}))
     return EXIT_OK
 
@@ -1779,20 +1784,25 @@ def cmd_split(a):
         manifest = split_manifest(mf, root)
         if a.action in ("create", "apply"):
             path = sd / "scopes.json"
-            scopes = read_state_json(path, {})
+            try:
+                scopes = read_state_json(path, {})
+            except (OSError, ValueError):
+                scopes = None
             if not isinstance(scopes, dict):
-                return split_error("invalid scopes.json")
+                return split_error(f"{path} cannot be read: inspect the main checkout, delete this file by hand, "
+                                   "then repeat with --accept-main")
+            tags = []
             if a.action == "apply" and not manifest:
                 scopes.pop(MAIN_SCOPE, None)
             if not a.accept_main and (manifest or a.action == "apply"):
-                error = check_main(root, scopes)
+                error = check_main(root, scopes, tags)
                 if error:
                     return error
             if a.action == "apply":
-                return split_apply(a, root, manifest, path, scopes)
+                return split_apply(a, root, manifest, path, scopes, tags)
         registered = registered_worktrees(root)
         if a.action == "create":
-            return split_create(a, root, manifest, mf, registered, scopes)
+            return split_create(a, root, manifest, mf, registered, scopes, tags)
         if a.action == "collect":
             return split_collect(a, root, manifest, mf, registered)
         if a.action == "clean":

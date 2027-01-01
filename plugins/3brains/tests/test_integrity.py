@@ -365,6 +365,9 @@ class Integrity(Base):
         self.assertFalse(any(check.changed()))
         self.assertTrue(check.report()[1])
         self.assertFalse(b3.WriteCheck.restore(saved).report()[1])
+        self.git("tag", "own")
+        self.git("fetch", ".", "tag", "own")
+        self.assertIn("refs/tags/own", check.changed()[2])
 
     def test_refs(self):
         self.git("branch", "other")

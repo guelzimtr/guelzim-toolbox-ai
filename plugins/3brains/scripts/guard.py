@@ -8,12 +8,14 @@ import glob
 import json
 import os
 import re
+import select
 import shlex
 import signal
 import stat
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 DEPLOY = (re.compile(r"\b(kubectl\s+(apply|delete|replace|rollout)|helm\s+(install|upgrade|uninstall)|terraform\s+(apply|destroy)|"
@@ -377,7 +379,7 @@ def embedded_scripts(text):
         i += 1
 
 
-def lex_line(text, start):
+def lex_line(text, start, spans=None):
     """Protect quoted words and substitutions before shlex splits shell punctuation.
 
     Return one logical line, literal decoding table, and embedded shell commands.
@@ -404,8 +406,14 @@ def lex_line(text, start):
         prefix = re.split(r"[();&|]", "".join(pieces))[-1].split()
         return all(word in RESERVED or word in extra for word in prefix)
 
+    word_start = start
+    ranges = []
     while i < len(text):
         ch = text[i]
+        if spans is not None and not quote and ch in " \t\r\n();&|<>":
+            if i > word_start:
+                ranges.append((word_start, i))
+            word_start = i + 1
         if ch == "\\" and quote != "'":
             if i + 1 == len(text):
                 raise ParseError("unterminated escape")
@@ -505,6 +513,13 @@ def lex_line(text, start):
                 value = Quoted(value)
                 value.mask = re.sub(r"\x01\d+\x02", lambda m: masked(m.group()), token)
             tokens.append((value, False, scripts, quoted))
+    if spans is not None:
+        if word_start < i:
+            ranges.append((word_start, i))
+        words = [t for t in tokens if not t[1]]
+        if len(words) != len(ranges):
+            raise ParseError("ambiguous word boundaries")
+        spans.update((id(t), span) for t, span in zip(words, ranges))
     return tokens, i
 
 
@@ -1116,13 +1131,89 @@ GIT_TAINT = re.compile(r"GIT_\w+\+?=|\b(?:" + "|".join(sorted(GIT_ENV)) +
                        r"|\bhash\s+(?!-r\s*(?:[;&|\n]|$))[-\"'$`\\{]|\bgit\s*\(\s*\)|\bfunction\s+git\b|\balias\s+[^;\n]*\bgit=")
 
 
+SEARCHERS = {"grep", "egrep", "fgrep", "rg"}
+PIPE_READERS = SEARCHERS | {"head", "tail", "wc", "cut", "tr"}  # sort and uniq can write a file
+# The only other commands that may share a call with printed text: none can run text or change the shell, except for its folder
+COMPANIONS = {"cd", "ls", "cat", "touch", "mkdir", "pwd", "true", "head", "tail", "wc", "diff", "stat"}
+# sed scripts behind xargs: one substitution without the flags e (run a program) and w (write a file)
+SUBSTITUTION = re.compile(r"s([^\\\w\s])(?:\\.|(?!\1)[^\\\n])*\1(?:\\.|(?!\1)[^\\\n])*\1[gIip0-9]*")
+
+
+def inert_arguments(cmd):
+    """Return the raw scan and the number of leading words to scan per simple command.
+
+    Printed text is only harmless while nothing else in the call can run it, so one command outside COMPANIONS keeps the full scan."""
+    if any(c in cmd for c in ("#", "\\\n", "\x01", "\x02", "<<", "((", "[[")) or re.search(r"\$\{?(?:_|BASH_)", cmd):
+        return cmd, {}
+    try:
+        spans = {}
+        parts, cursor = [], 0
+        while cursor < len(cmd):
+            tokens, cursor = lex_line(cmd, cursor, spans)
+            if tokens and tokens[-1][1] and tokens[-1][0] in ("|", "|&", "&&", "||"):
+                return cmd, {}
+            for number, (part, sep) in enumerate(command_parts(tokens)):
+                parts.append(((cursor, number), part, sep))
+        if any(sep not in ("", ";", "&", "&&", "||", "|") or
+               part and part[0][0] in RESERVED | {"for", "select", "case", "function", "time"}
+               for _, part, sep in parts):
+            return cmd, {}
+        raw, limits, safe, others = list(cmd), {}, True, []
+        for index in reversed(range(len(parts))):
+            location, part, sep = parts[index]
+            reader = index > 0 and parts[index - 1][2] == "|"
+            if sep != "|":
+                safe = True
+            if not safe or not part or any(op or scripts or re.search(r"`|\$[([]|\$\{(?![a-zA-Z_]\w*\})|\$\w+\[", value)
+                                          for value, op, scripts, _ in part):
+                safe = False
+                others.append(part)
+                continue
+            words = [t[0] for t in part]
+            pos = int(words[0] in ("command", "builtin") and not part[0][3])
+            if pos >= len(words) or part[pos][3]:
+                safe = False
+                others.append(part)
+                continue
+            name, args = words[pos], words[pos + 1:]
+            safe = name in PIPE_READERS if reader else (
+                name in SEARCHERS or name == "echo" or
+                name == "printf" and args and not args[0].startswith("-") and
+                not re.search(r"[$*?\[{}~]", getattr(args[0], "mask", args[0]).replace("\ue001", "$")) or
+                name == "git" and args and not part[pos + 1][3] and args[0] in ("commit", "log", "grep"))
+            if name == "rg" and any(a.startswith(("--pre", "--hostname-bin")) or "$" in a for a in args):
+                safe = False
+            if name == "git" and any(a.startswith(("--o", "-O")) or re.search(r"[$*?\[{~]", getattr(a, "mask", a)) for a in args):
+                safe = False  # --output writes a file, -O starts a program
+            if safe:
+                limits[location] = pos + 1
+                for token in part[pos + 1:]:
+                    start, end = spans[id(token)]
+                    raw[start:end] = " " * (end - start)
+            else:
+                others.append(part)
+        for part in others:
+            if not part:
+                continue
+            word, op, _, quoted = part[0]
+            if (op or quoted or word not in COMPANIONS and not (
+                    word == "git" and len(part) > 1 and not part[1][3] and part[1][0] in ("status", "add"))):  # diff and show can write a file
+                return cmd, {}
+            if any(t[1] or re.search(r"`|[<>]\(|\$[([]|\$\{(?![a-zA-Z_]\w*\})|\$\w+\[", TOPLEVEL.sub("", t[0])) for t in part):
+                return cmd, {}
+        return "".join(raw), limits
+    except (ParseError, ValueError, KeyError, IndexError, RecursionError):
+        return cmd, {}
+
+
 def check_shell(cmd, cwd, cfg, depth=0, state=None):
     # A decoded option in a later word or nested shell also affects earlier checks.
     if depth and "retry" in cfg:
         return check_script(cmd, cwd, cfg, depth, state)
-    dots = DOTS.search(cmd) or os.getenv("GLOBIGNORE") or "dotglob" in os.getenv("BASHOPTS", "").lower()
-    git_unknown = GIT_TAINT.search(cmd) or any(k in GIT_ENV or k.startswith("GIT_CONFIG") for k in os.environ)
-    cfg = dict(cfg, retry=False, dots=bool(dots), git_unknown=bool(git_unknown))
+    scan, limits = inert_arguments(cmd) if not depth else (cmd, {})
+    dots = DOTS.search(scan) or os.getenv("GLOBIGNORE") or "dotglob" in os.getenv("BASHOPTS", "").lower()
+    git_unknown = GIT_TAINT.search(scan) or any(k in GIT_ENV or k.startswith("GIT_CONFIG") for k in os.environ)
+    cfg = dict(cfg, inert=limits, retry=False, dots=bool(dots), git_unknown=bool(git_unknown))
     result = check_script(cmd, cwd, cfg, depth, state)
     if not result and cfg["retry"]:
         return check_script(cmd, cwd, cfg, depth, state)
@@ -1862,7 +1953,112 @@ def toplevel(cwd):
         return path
 
 
+def tracked_names(cwd, specs):
+    argv = ["git", "--no-optional-locks", "-c", "core.fsmonitor=false", "ls-files", "-z", "--cached", "--", *specs]
+    data = bytearray()
+    deadline = time.monotonic() + 2
+    with subprocess.Popen(argv, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL) as proc:
+        try:
+            while True:
+                left = deadline - time.monotonic()
+                if left <= 0 or not select.select([proc.stdout], [], [], left)[0]:
+                    raise Denied(UNKNOWN)
+                chunk = os.read(proc.stdout.fileno(), 16384)
+                if not chunk:
+                    break
+                data.extend(chunk)
+                if len(data) > 262144 or data.count(0) > 500:
+                    raise Denied(UNKNOWN)
+            if proc.wait(timeout=max(0, deadline - time.monotonic())) or not data.endswith(b"\0"):
+                raise Denied(UNKNOWN)
+        except subprocess.TimeoutExpired:
+            raise Denied(UNKNOWN) from None
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+    return os.fsdecode(bytes(data[:-1])).split("\0")
+
+
+def xargs_write(cmd, cwd, cfg):
+    """Prove both the producer and consumer before replacing the unknown stdin operand."""
+    if "\n" in cmd or "#" in cmd or "\x01" in cmd or "\x02" in cmd:
+        return
+    tokens, _ = lex_line(cmd, 0)
+    parts = command_parts(tokens)
+    if len(parts) != 2 or parts[0][1] != "|" or parts[1][1]:
+        return
+    source, dest = parts[0][0], parts[1][0]
+    if any(op or scripts or "$" in word or "`" in word or ASSIGNMENT.match(word)
+           or re.search(r"[*?\[{}~]", getattr(word, "mask", word))
+           for word, op, scripts, _ in source + dest):
+        return
+    left, right = [[t[0] for t in side] for side in (source, dest)]
+    if left[:2] != ["git", "ls-files"] or right[:1] != ["xargs"]:
+        return
+    if any(t[3] for t in source[:2] + dest[:1]):
+        return
+    specs = left[2:]
+    nul = False
+    while specs and specs[0] in ("-z", "-c", "--cached"):
+        nul |= specs.pop(0) == "-z"
+    if specs[:1] == ["--"]:
+        specs.pop(0)
+    if any(not a or a.startswith(("-", ":")) for a in specs):
+        return
+    rest = right[1:]
+    null_input = False
+    while rest and rest[0].startswith("-"):
+        flag = rest.pop(0)
+        if flag in ("-0", "--null"):
+            null_input = True
+        elif flag == "-n" and rest and re.fullmatch("[1-9][0-9]*", rest[0]):
+            rest.pop(0)
+        elif flag not in ("-r", "--no-run-if-empty") and not re.fullmatch("--max-args=[1-9][0-9]*", flag):
+            return
+    if not rest or rest[0] not in ("rm", "touch", "chmod", "sed") or dest[len(right) - len(rest)][3]:
+        return
+    name, args = rest[0], rest[1:]
+    if nul != null_input or cfg["git_unknown"] or not os.path.isabs(cwd) or "$" in str(cwd) or any(
+            k.startswith("GIT_") and ("PATHSPEC" in k or "EXEC" in k) for k in os.environ):
+        return
+    if name == "sed":
+        if args[:1] not in (["-i"], ["--in-place"]):
+            return
+        args = args[1:]
+        if args[:1] == ["-e"]:
+            args = args[1:]
+        if not args or not SUBSTITUTION.fullmatch(args[0]) or any(a.startswith("-") for a in args):
+            raise Denied(UNKNOWN)
+    elif name == "chmod":
+        if not args or not re.fullmatch(r"[0-7]+|[ugoa]*[+=-][rwxXstugo]+", args[0]):
+            raise Denied(UNKNOWN)
+    else:
+        flags = {"-f", "-r", "-R", "-rf", "-fr", "--force", "--recursive"} if name == "rm" else {"-a", "-m", "-c"}
+        for a in args:
+            if a == "--":
+                break
+            if a.startswith("-") and a not in flags:
+                return
+    denied = inspect_words(left, cwd, cfg, 0)
+    if denied:
+        raise Denied(denied)
+    for filename in tracked_names(cwd, [a.replace(LITERAL, "$") for a in specs]):
+        if (not filename or filename.startswith(("-", "~")) or LITERAL in filename or
+                not nul and (not filename.isascii() or not filename.isprintable() or set(filename) & set(" \x22\x27\x5c"))):
+            raise Denied(UNKNOWN)
+        item = Quoted(filename.replace("$", LITERAL))
+        item.mask = item.translate(PROTECTED)
+        rest.append(item)
+    denied = inspect_words(rest, cwd, cfg, 0)
+    if denied:
+        raise Denied(denied)
+    return True
+
+
 def parse_shell(cmd, cwd, cfg, depth, state=None):
+    if not depth and state is None and "xargs" in cmd and xargs_write(cmd, cwd, cfg):
+        return None
     if state is None:
         state = dict(cwd=cwd, previous=None, stack=[], variables=dict(os.environ), hidden=False)
     cwd, previous, stack = state["cwd"], state["previous"], state["stack"]
@@ -1971,7 +2167,8 @@ def parse_shell(cmd, cwd, cfg, depth, state=None):
 
             root = None
             expanded = []
-            for value, op, scripts, quoted in part:
+            limit = None if depth else cfg["inert"].get((i, index))
+            for offset, (value, op, scripts, quoted) in enumerate(part):
                 if not op:
                     mask = value.mask if quoted else ""
                     if scripts and not hidden and not cfg["git_unknown"] and TOPLEVEL.search(value):
@@ -1980,13 +2177,14 @@ def parse_shell(cmd, cwd, cfg, depth, state=None):
                             mask = TOPLEVEL.sub(lambda m: root.translate(PROTECTED), mask)
                             value = TOPLEVEL.sub(lambda m: root, value)
                     value = MKTEMP.sub(lambda m: temporary(m, cwd), VARIABLE.sub(expand, value))
-                    shell_options(value, cfg)
+                    if limit is None or offset < limit:
+                        shell_options(value, cfg)
                     if quoted:
                         value = Quoted(value)
                         value.mask = MKTEMP.sub(lambda m: temporary(m, cwd), expand_mask(mask))
                 expanded.append((value, op, scripts, quoted))
             words, targets, inputs, docs, here_strings = redirects(expanded)
-            computed_options(words, cfg)
+            computed_options(words[:limit], cfg)
             for source in inputs:
                 denied = check_path(source, cwd, cfg, True, read=True)
                 if denied:

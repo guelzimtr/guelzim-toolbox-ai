@@ -1272,14 +1272,88 @@ class TestGuardTables(Base):
                                 "eval 'cat app/*'; shopt -s dot''glob", "bash -c \"shopt -s dot''glob\"; cat app/*",
                                 "shopt -s dotglo{b,b}; cat app/*", "cat app/*; builtin shopt -s dotglo{b,b}",
                                 'shopt -s "$option"; cat app/*', "bash -O dotglo{b,} -c 'cat app/*'",
-                                "cat {app/.*,a/*}", "cat app/*; echo BASHOPTS", "shopt -s dotglob; cat app/[.]env"],
+                                "cat {app/.*,a/*}", "shopt -s dotglob; cat app/[.]env"],
                     self.ROOT: ["rm -rf " + p for p in ("*", "./*", "?*", "*/", "*/*", "*/.", "{*,x}", "[!.]*")] +
                                ["mv ./* /tmp/x"], "protected path": ["rm -rf .[^.]*"]},
-                   ["cat app/*", "cat app/[.]env", "grep x app/*", "mv app/* .", 'cat "$PWD"/app/*', "rm -rf build/*", "cat *",
+                   ["cat app/*; echo BASHOPTS", "cat app/*", "cat app/[.]env", "grep x app/*", "mv app/* .", 'cat "$PWD"/app/*', "rm -rf build/*", "cat *",
                     "shopt -s nullglob; cat app/*", "bash -c 'cat app/*' x{a,b}", "set -- app/*; cat app/*"])
         for env in ({"GLOBIGNORE": "x"}, {"BASHOPTS": "extglob:dotglob"}):
             with mock.patch.dict(os.environ, env):
                 self.table({self.READ: ["cat app/*", "bash -c 'cat app/*'"]})
+
+    def test_printed_options(self):
+        top = 'cd "$(git rev-parse --show-toplevel)" && touch a/x'
+        cfg = dict(write_roots=[str(self.repo)], allow_commit=True)
+        for prefix in ("rg hash --type py", 'echo "commit hash $sha"', 'echo "PATH=$PATH"', 'command echo "PATH=$PATH"',
+                       "rg PATH | head -5", 'git commit -m "fix hash -p and PATH"', "git log --grep PATH"):
+            with self.subTest(prefix=prefix):
+                self.assertIsNone(guard.check_shell(prefix + "; " + top, str(self.repo), cfg))
+        self.table({self.UNKNOWN: [p + "; " + top for p in ("hash -p /tmp/git git", "builtin hash -p /tmp/git git",
+                    "PATH=/tmp:$PATH", "PATH=/tmp echo x", "printf -v PATH /tmp", 'printf "$f" PATH=',
+                    'echo "${GIT_DIR:=/etc}"', "echo $((PATH=1))", 'rg --pre "PATH" x', '"$c" PATH=')]})
+        (self.repo / "app").mkdir(exist_ok=True)
+        (self.repo / "app/.env").touch()
+        self.table({self.READ: [p + "; cat app/*" for p in ("echo 'shopt -s dotglob' > f; . ./f",
+                    "echo 'shopt -s dotglob' | tee f; . ./f", 'echo "shopt -s dotglob" | bash',
+                    'eval "$(echo shopt -s dotglob)"', "echo() { shopt -s dotglob; }; echo",
+                    'alias echo="shopt -s dotglob"', '{ echo "shopt -s dotglob"; } > f; . ./f')]},
+                   ['echo shopt "*"; cat app/*', 'echo "shopt -s dotglob"; cat app/*'])
+        # text that was only printed must not come back as a command
+        text = 'echo "shopt -s dotglob"'
+        self.table({self.READ: [text + "; " + a + "; cat app/*" for a in (
+                        "$_", 'eval "$_"', 'command eval "${_}"', "x=$_; $x", 'bash -c "$_"', "fc -s", "source /dev/stdin", '"$0" -c x',
+                        "shopt -s $_", 'trap "$BASH_COMMAND" DEBUG', ". <(git log -1)", 'x="$(git log -1)"; $x')] +
+                    [text + " | " + a + "; cat app/*" for a in ("sort -o f", "uniq - f", "tee f", "cat")]})
+        printed = 'git log -1 --format="shopt -s dotglob" --output=f; '
+        self.table({self.READ: ["shopt -s expand_aliases\nalias echo=eval\n" + text + "\ncat app/*", printed + "command $y ./f; cat app/*",
+                                printed + "builtin {source,./f}; cat app/*", printed + "cat app/*"],
+                    self.UNKNOWN: [a + "; " + top for a in (
+                        "alias echo=export; echo GIT_WORK_TREE=/etc", 'x=_; echo GIT_WORK_TREE=/etc; export "${!x}"',
+                        "git log -1 --output=GIT_WORK_TREE=..; export GIT_W*", "git log --outpu=GIT_WORK_TREE=..", 'echo "$x[PATH=1]"',
+                        "echo PATH=x; find . -name x -exec y {} +", "echo PATH=x; make", "echo PATH=x; y=1",
+                        "echo PATH=x; git show -s --format=%B --output=bin/git", "echo PATH=x; git diff --output=f")]})
+        self.table({self.UNKNOWN: ["echo PATH=/tmp/x; " + a + "; " + top for a in ("export $_", "x=$_; export $x", 'eval "$_"')]})
+
+    def test_tracked_xargs(self):
+        pipe = "git ls-files | xargs "
+        self.table({self.UNKNOWN: [pipe + a for a in ("sed -i", "sed -i -f file", "rm < list", "rm; true",
+                    "-I{} rm {}", "-a file rm", "-d , rm", "chmod", "-P 2 rm", "cp", "mv", "sh -c 'rm \"$@\"' _",
+                    "perl -pi -e x", "sed -i '1e id'", "sed -i s/a/id/e", "sed -i 's/a/b/w /tmp/out'", "sed -i '1w /tmp/out'",
+                    "sed -i 's/a/b/;1e id'", "sed -i '1r /etc/passwd'")] +
+                    [p + " xargs rm" for p in ("git ls-files -z |", "git ls-files -o |", "git ls-files --others |",
+                    "git -C a ls-files |", "git ls-files --recurse-submodules |", "git ls-files ':*.txt' |",
+                    "cd a && git ls-files |", "ln -s a link ; git ls-files |", "git ls-files | cat |",
+                    "git ls-files |&", "PATH=/bin git ls-files |", "git ls-files ../ |")] + [pipe + "-0 rm"]},
+                   [pipe + "rm", pipe + "-n 1 touch", pipe + "chmod +x", pipe + "sed --in-place -e s/x/y/", pipe + "sed -i 's/a/b/'",
+                    "git ls-files '*.py' | xargs ruff check", "git ls-files | xargs ./tool",  # unknown programs pass as before
+                    pipe + "sed -n 1p", "git ls-files -z | xargs -0 sed s/a/b/", pipe + "sed -f script",  # sed that only prints
+                    "git ls-files --cached -- '*.txt' | xargs --no-run-if-empty --max-args=2 rm -f"])
+        cfg = dict(write_roots=[str(self.repo / "a")], allow_commit=False)
+        with mock.patch.object(guard.tempfile, "gettempdir", return_value=str(self.tmp / "scratch")):
+            refusal = guard.check_shell("git ls-files -- ../b | xargs rm", str(self.repo / "a"), cfg)
+        self.assertIn(self.OUTSIDE, refusal or "")
+        self.assertIn("y.txt", refusal or "")
+        with mock.patch.dict(os.environ, {"GIT_INDEX_FILE": "x"}):
+            self.table({self.UNKNOWN: [pipe + "rm"]})
+        for filename in ("a b", "é", "a$[x]", "-option", ".env", ".3brains.json", "link"):
+            path = self.repo / filename
+            if filename == "link":
+                path.symlink_to("/etc/passwd")
+            else:
+                path.touch()
+            self.git("add", "--", filename)
+            src = "git ls-files -z -- '" + filename + "' | xargs -0 touch"
+            if filename in ("a b", "é", "a$[x]"):
+                self.table({}, [src])
+                if filename != "a$[x]":
+                    self.table({self.UNKNOWN: ["git ls-files -- '" + filename + "' | xargs rm"]})
+            else:
+                self.table({self.OUTSIDE if filename == "link" else self.UNKNOWN if filename == "-option" else "protected path":
+                            [src if filename != "-option" else "git ls-files -z | xargs -0 rm"]})
+        for i in range(501):
+            (self.repo / "a" / str(i)).touch()
+        self.git("add", "a")
+        self.table({self.UNKNOWN: ["git ls-files a | xargs rm"]})
 
     def test_git_toplevel(self):
         top = "$(git rev-parse --show-toplevel)"

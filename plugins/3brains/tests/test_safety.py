@@ -670,7 +670,7 @@ class TestAgySafety(Base):
             self.assertIn(rule[len("command("):-1], text)
         r = self.b3("run", "codex", "--brief", str(brief), extra={"FAKE_BRIEF": str(captured)})
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(captured.read_text(), brief.read_text())
+        self.assertEqual(captured.read_text().split("\n\n", 1)[1], brief.read_text())
 
 
 class TestProcessSafety(Base):

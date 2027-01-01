@@ -62,6 +62,18 @@ The provider's wording is not recognised yet. Record the limit yourself so the r
 python3 "$B3" limits record codex --seconds 3600 --scope daily
 ```
 
+## The `routing` gate fails
+
+Claude did work that belongs to Codex or agy, and no reason is recorded. Let the named agent do it, or record the reason:
+
+```sh
+python3 "$B3" runlog route --task <id> --role implementer --reason user
+```
+
+Reasons are `user` (you asked for it), `no-code`, `unavailable`, `split` and `other`. The last one and `unavailable` need `--detail`. `runlog cost` counts such tasks as `claude_routes`.
+
+If Codex ran but the reply shows `no files changed`, read the reply: it may have stopped with a question.
+
 ## Gates report `INCOMPLETE`
 
 Check each suite in the tests result. A single empty or unavailable suite can make the run incomplete even when another passed. The `detail` field says why. Set the test command for the project in `.3brains.json`, or pass it once:
@@ -72,9 +84,9 @@ python3 "$B3" gates --test-cmd "<command>"
 
 ## agy cannot read the brief
 
-Check whether its file viewer can reach the main checkout’s private runs directory from the selected worktree. Check `NOTE` for missing session rules. An empty, incomplete or permission-denied reply needs investigation. Avoid putting credentials in extra arguments.
+Since 0.7.1 the folder with the brief is opened to agy with `--add-dir`, also in a linked worktree. If `NOTE` says that `--add-dir` is unavailable, update agy or start it from the main checkout. If `FIX` says that the allow rules are complete, agy asked for another file outside its workspace: name its folder in `B3_AGY_EXTRA_ARGS="--add-dir <folder>"`. An empty, incomplete or permission-denied reply needs investigation. Avoid putting credentials in extra arguments.
 
-**Run retention defaults to 30 days.** Each run deletes older transcripts (named like `20260101T123456-a1b2c3.out` in `.3brains/runs/`) and older patches in `.3brains/patches/` whose worktree is no longer tracked. `B3_KEEP_RUNS_DAYS` changes the number of days; `0` or a negative value keeps both, and an invalid value means 30. A temporary `.brief` copy left by a killed run is deleted after one day, whatever the setting. The run log and your own briefs stay until you remove them.
+**Run retention defaults to 30 days.** Each run deletes older transcripts (named like `20260101T123456-a1b2c3.out` in `.3brains/runs/`) and older patches in `.3brains/patches/` whose worktree is no longer tracked. `B3_KEEP_RUNS_DAYS` changes the number of days; `0` or a negative value keeps both, and an invalid value means 30. A temporary `.brief` folder left by a killed run is deleted after one day, whatever the setting. The run log and your own briefs stay until you remove them.
 
 ## The secret gate fails on a test fixture
 

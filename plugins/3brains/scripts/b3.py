@@ -34,7 +34,7 @@ except ImportError:
     fcntl = None
 
 UTC = dt.timezone.utc
-VERSION = "0.7.0"
+VERSION = "0.7.1"
 
 EXIT_OK, EXIT_REFUSED, EXIT_LIMIT, EXIT_TRANSIENT, EXIT_ERROR, EXIT_SCOPE, EXIT_CONFLICT, EXIT_PERMISSION, EXIT_INCOMPLETE = 0, 3, 10, 11, 12, 13, 14, 15, 16
 
@@ -516,7 +516,10 @@ def runlog_add(entry, cwd=None):
 
 
 TASK_ID = re.compile(r"t[0-9]{8}T[0-9]{6}-[a-f0-9]{6}")
-CLASSES = ("S", "M", "L")
+POLICY = {"S": {"planner": None, "implementer": "claude"},
+          "M": {"planner": "claude", "implementer": "codex"},
+          "L": {"planner": "agy", "implementer": "codex"}}
+CLASSES = tuple(POLICY)
 RESULTS = ("accepted", "rejected", "reverted")
 METRICS = ("tokens_reported", "tokens_estimated", "duration_s")
 
@@ -595,7 +598,7 @@ def runlog_summary(cwd=None):
     rows, _ = read_log(cwd)
     by = {}
     for r in rows:
-        if r.get("event") in ("task", "extend", "usage", "review", "gates", "outcome"):
+        if r.get("event") in ("task", "route", "limited", "extend", "usage", "review", "gates", "outcome"):
             continue
         agent, status = r.get("agent", "?"), r.get("status", "?")
         if isinstance(agent, str) and isinstance(status, str):
@@ -630,13 +633,14 @@ def add_usage(group, agent, row):
 def runlog_cost(cwd=None):
     rows, bad = read_log(cwd)
     sizes = tasks(rows)
+    routed = set()
     outcomes, rounds, agents = {}, {}, {}
     seen = {key: set() for key in ("outcome", "claude_usage", "gates", "review")}
     missing = dict(unreadable_lines=bad, runs_without_task=0, runs_without_tokens=0)
     classes, finished = {}, {}
     for size in (*CLASSES, "unknown"):
         classes[size] = dict.fromkeys(("tasks", *RESULTS, "no_outcome", "rework_rounds",
-                                       "gate_failures", "limit_hits"), 0)
+                                       "gate_failures", "limit_hits", "claude_routes"), 0)
         classes[size]["by_agent"] = {}
         finished[size] = {}
     runs = []
@@ -652,7 +656,9 @@ def runlog_cost(cwd=None):
         n = row.get("round")
         if task and type(n) is int and 0 <= n <= 99:
             rounds[task] = max(rounds.get(task, 0), n)
-        if event == "outcome" and task and row.get("result") in RESULTS:
+        if event == "route" and task:
+            routed.add(task)
+        elif event == "outcome" and task and row.get("result") in RESULTS:
             outcomes[task] = row["result"]
             seen["outcome"].add(task)
         elif event in ("gates", "review") and task:
@@ -683,6 +689,7 @@ def runlog_cost(cwd=None):
     for task, size in sizes.items():
         bucket = classes[size]
         bucket["tasks"] += 1
+        bucket["claude_routes"] += task in routed
         bucket[outcomes.get(task, "no_outcome")] += 1
         bucket["rework_rounds"] += rounds.get(task, 0)
     for task, size, agent, row in runs:
@@ -738,16 +745,37 @@ def log_parser(rl):
     usage.add_argument("--effort", choices=["low", "medium", "high"])
     outcome = actions.add_parser("outcome")
     outcome.add_argument("--result", required=True, choices=RESULTS)
-    for parser in (review, usage, outcome, extend):
+    route = actions.add_parser("route")
+    route.add_argument("--role", required=True, choices=["planner", "implementer"])
+    route.add_argument("--reason", required=True, choices=["user", "no-code", "unavailable", "split", "other"])
+    route.add_argument("--detail")
+    for parser in (review, usage, outcome, extend, route):
         parser.add_argument("--task", required=True)
     for parser in (review, usage):
         parser.add_argument("--round", type=int, choices=range(100), metavar="0..99", required=parser is review)
 
 
+def agent_states():
+    agents = {}
+    for agent in ("codex", "agy"):
+        state = limits_state(agent)
+        agents[agent] = (dict(state="limited", until=state["until"]) if state["state"] == "limited"
+                         else dict(state="available"))
+    return agents
+
+
 def log_event(a):
+    if a.action == "route":
+        if a.reason in ("other", "unavailable") and not (a.detail or "").strip():
+            raise ValueError("--detail required for " + a.reason)
+        if a.detail is not None and (len(a.detail) > 200 or a.detail.splitlines() != [a.detail]
+                                     or detect_leaks(a.detail)):
+            raise ValueError("--detail must be one line of at most 200 characters without credentials")
     if a.action == "task":
+        agents = agent_states()
         entry = {"task": time.strftime("t%Y%m%dT%H%M%S-") + uuid.uuid4().hex[:6], "class": vars(a)["class"],
-                 "max_rounds": 1 if a.lite else 3}
+                 "max_rounds": 1 if a.lite else 3,
+                 "limited": [name for name, state in agents.items() if state["state"] == "limited"]}
     else:
         task_fields(a)
         entry = {k: v for k, v in vars(a).items() if k not in ("cmd", "action") and v is not None}
@@ -755,7 +783,7 @@ def log_event(a):
             entry.update(agent="claude", tokens_source="reported")
     runlog_add(dict(entry, event=a.action))
     if a.action == "task":
-        print(json.dumps(entry))
+        print(json.dumps(dict(entry, agents=agents, **POLICY[entry["class"]])))
     elif a.action == "review" and a.verdict == "CHANGES_REQUIRED":
         limit = round_limit(a)
         if a.round >= limit:
@@ -1171,9 +1199,31 @@ def prune(folder, pattern, days, keep=()):
             pass
 
 
+def remove_brief(folder):
+    try:
+        reject_link_parents(folder)
+        fd = os.open(folder, os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY)
+        try:
+            for name in os.listdir(fd):  # the agent may have left files of its own
+                with contextlib.suppress(OSError):
+                    os.unlink(name, dir_fd=fd)
+        finally:
+            os.close(fd)
+        folder.rmdir()
+    except OSError:
+        pass
+
+
 def prune_runs(runs, run_id, task=None):
     run_file = r"[0-9]{8}T[0-9]{6}-[0-9a-f]{6}\."
-    prune(runs, run_file + "brief", 1, (run_id,))  # left behind by a killed run
+    prune(runs, run_file + "brief", 1, (run_id,))  # left behind by a killed run, before 0.7.1 as a file
+    cutoff = time.time() - 86400
+    for folder in runs.iterdir():
+        if folder.stem != run_id and re.fullmatch(run_file + "brief", folder.name):
+            with contextlib.suppress(OSError):
+                info = folder.lstat()
+                if stat.S_ISDIR(info.st_mode) and info.st_mtime < cutoff:
+                    remove_brief(folder)
     try:
         days = int(os.environ.get("B3_KEEP_RUNS_DAYS", "30"))
     except ValueError:
@@ -1211,19 +1261,28 @@ def build_cmd(agent, mode, effort, brief_text, notes):
         if os.environ.get("CODEX_MODEL"):
             cmd += ["-m", os.environ["CODEX_MODEL"]]
         cmd += ["-c", f'model_reasoning_effort="{effort}"', "-"]
-        return cmd, brief_text
+        prefix = (f"The 3brains orchestrator started this {mode} run and already handled sizing, planning, guard and gates. "
+                  "Do the brief directly. Do not start 3brains or 3brains-lite, call b3.py run/guard/runlog/scope/split "
+                  "or delegate to other agents, even if CLAUDE.md or AGENTS.md makes that workflow mandatory. "
+                  "All other project instructions still apply. Nobody can answer questions. For unclear points choose "
+                  "the safest reading, continue and report it.\n\n")
+        return cmd, prefix + brief_text
     cmd = ["agy", "--mode", "plan", "-p", agy_brief("Use your built-in file viewer to read this file completely and follow its instructions: " + str(brief_text))]
     extra = os.environ.get("B3_AGY_EXTRA_ARGS")
     if extra:
         cmd += shlex.split(extra)
     try:
         help_out = sh(["agy", "--help"], timeout=10)
-        supported = help_out.returncode == 0 and re.search(r"--settings\b", help_out.stdout + help_out.stderr)
+        flags = help_out.stdout + help_out.stderr if help_out.returncode == 0 else ""
     except (OSError, subprocess.TimeoutExpired, UnicodeError):
-        supported = False
+        flags = ""
+    if re.search(r"--add-dir\b", flags):
+        cmd += ["--add-dir", str(brief_text.parent)]
+    else:
+        notes.append(("NOTE", "agy --add-dir unavailable; worktree briefs may be inaccessible"))
     if any(x.split("=")[0] == "--settings" for x in cmd[5:]):
         notes.append(("NOTE", "using B3_AGY_EXTRA_ARGS --settings; session deny list skipped"))
-    elif supported:
+    elif re.search(r"--settings\b", flags):
         cmd += ["--settings", json.dumps({"permissions": {"deny": AGY_SESSION_DENY}})]
     else:
         notes.append(("NOTE", "agy --settings unavailable; session deny list skipped"))
@@ -1313,6 +1372,8 @@ def run_checked(a, run_id, cleanup):
         return EXIT_REFUSED
     st = limits_state(agent, workdir)
     if st["state"] == "limited":
+        if "task" in entry:
+            runlog_add(dict(event="limited", agent=agent, mode=mode, task=entry["task"], round=entry["round"]), workdir)
         emit([("STATUS", "LIMIT_REACHED"), ("AGENT", agent), ("SCOPE", st["scope"]), ("RESET_AT", st["until"]),
               ("RESET_ESTIMATED", str(st.get("estimated", False)).lower()), ("RAW", redact(st.get("raw", ""))), ("NOTE", "cached; agent not invoked")])
         return EXIT_LIMIT
@@ -1336,10 +1397,12 @@ def run_checked(a, run_id, cleanup):
             runlog_add(dict(entry, status="ERROR"), workdir)
             return EXIT_ERROR
     progress("working tree state recorded" if check else "run state recorded")
-    brief = runs / f"{run_id}.brief"
+    folder = runs / f"{run_id}.brief"
+    brief = folder / "brief.md"
     cmd, stdin = build_cmd(agent, mode, effort, brief if agent == "agy" else brief_text, notes)
     if agent == "agy":
-        cleanup.callback(brief.unlink, missing_ok=True)
+        folder.mkdir(mode=0o700)  # first: never clean up a folder that another run created
+        cleanup.callback(remove_brief, folder)
         with os.fdopen(open_file(brief, os.O_WRONLY | os.O_CREAT | os.O_EXCL), "wb") as f:
             f.write(brief_text.encode())
     sandbox = cmd[3] if agent == "codex" else "none (agy permissions)"
@@ -1426,6 +1489,13 @@ def run_checked(a, run_id, cleanup):
     if denied and not out.strip():
         fix = (f'python3 "{Path(__file__).resolve()}" agy-permissions apply' if agent == "agy"
                else "grant the agent the permission it needs, then re-run once")
+        if agent == "agy":
+            data, err = agy_load(agy_settings_path())
+            if not err and not agy_missing(data)[0]:
+                fix = "the base allow rules are complete; " + (
+                    'agy probably requested a file outside its workspace. Use B3_AGY_EXTRA_ARGS="--add-dir <folder>" '
+                    "or run from the folder holding the file" if "read_file" in perm_line else
+                    "run agy interactively to see which command it asks for, and add that exact rule only if the user agrees")
         emit([("STATUS", "PERMISSION_DENIED"), ("AGENT", agent), ("EXIT", code), ("RAW", perm_line), ("FIX", fix),
               ("NOTE", "do not retry with the same settings; failover does not apply (not a usage limit)")] + wfields)
         entry["status"] = "PERMISSION_DENIED"
@@ -1464,6 +1534,8 @@ def run_checked(a, run_id, cleanup):
         return EXIT_TRANSIENT if kind == "TRANSIENT" else EXIT_ERROR
     limits_clear(agent, workdir)
     fields = [("STATUS", "OK" if wok else "SCOPE_VIOLATION"), ("AGENT", agent), ("MODE", mode), ("EFFORT", effort), ("DURATION_S", dur), ("OUTPUT_FILE", str(outfile))]
+    if writes and wok and wcount == 0:
+        fields.append(("NOTE", "no files changed: read the reply, the agent may have stopped early"))
     fields += wfields
     exit_code = EXIT_OK if wok else EXIT_SCOPE
     if writes:
@@ -2016,7 +2088,35 @@ def test_result(cmd, where, reason="", multiple=False):
     return result
 
 
-GATES = ("tests", "lint", "secrets", "sast", "audit")
+GATES = ("tests", "lint", "secrets", "sast", "audit", "routing")
+
+
+def routing_gate(task, size, cwd):
+    rows = [r for r in read_log(cwd)[0] if r.get("task") == task]
+    limited = next((r.get("limited", []) for r in rows if r.get("event") == "task"), [])
+    missing = []
+    for role, agent in POLICY[size].items():
+        if not agent or agent == "claude" or agent in limited or limits_state(agent, cwd)["state"] == "limited":
+            continue
+        # agy always runs in plan mode, so a forgotten --mode plan is still a plan
+        modes = WRITE_MODES if role == "implementer" else ("plan", *WRITE_MODES)
+        for row in rows:
+            if row.get("event") == "route" and row.get("role") == role:
+                break
+            if row.get("agent") != agent or row.get("mode") not in modes:
+                continue
+            if row.get("event") == "limited":
+                break
+            if row.get("event"):
+                continue
+            if row.get("status") in ("LIMIT", "SCOPE_VIOLATION"):
+                break
+            if row.get("status") == "OK" and (role == "planner" or row.get("files_changed") != 0):
+                break
+        else:
+            missing.append(f"{role} expected {agent}. Record Claude's reason with "
+                           f"b3 runlog route --task {task} --role {role} --reason other --detail '<reason>'")
+    return dict(name="routing", status="fail" if missing else "pass", detail="\n".join(missing))
 
 
 def snapshot(root, folder):
@@ -2094,10 +2194,12 @@ def lint_files(cwd, suffix):
 
 def cmd_gates(a):
     cwd = str(Path(a.workdir or os.getcwd()).resolve())
-    task_fields(a, cwd)
+    fields = task_fields(a, cwd)
     only = {n.strip() for n in a.only.split(",") if n.strip()} if a.only is not None else None
     if only is not None and (not only or only - set(GATES)):
         raise ValueError(f"--only: unknown or missing gate {', '.join(sorted(only - set(GATES)))}; choose from {', '.join(GATES)}")
+    if only and "routing" in only and not fields:
+        raise ValueError("routing requires --task")
     results = []
 
     def want(n):
@@ -2154,10 +2256,13 @@ def cmd_gates(a):
         else:
             results.append({"name": "audit", "status": "skipped",
                             "detail": "dependency audits need network; set B3_ALLOW_NETWORK_AUDIT=1 to enable"})
+    all_skipped = all(r["status"] == "skipped" for r in results)
+    if fields and want("routing"):
+        results.append(routing_gate(a.task, fields["class"], cwd))
     failed = [r["name"] for r in results if r["status"] == "fail"]
     skipped = [r["name"] for r in results if r["status"] == "skipped"]
     # lint, SAST and audits are optional; a run without tests, or without any result, proves too little to pass
-    status = "FAIL" if failed else "INCOMPLETE" if "tests" in skipped or len(skipped) == len(results) else "PASS"
+    status = "FAIL" if failed else "INCOMPLETE" if "tests" in skipped or all_skipped else "PASS"
     if vars(a).get("task"):
         runlog_add(dict(event="gates", task=a.task, status=status, failed=failed, skipped=skipped, round=vars(a).get("round", 0)), cwd)
     print(json.dumps({"status": status, "failed": failed, "skipped": skipped, "results": results}, indent=2))

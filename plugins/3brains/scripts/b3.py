@@ -775,6 +775,18 @@ def dirty_snapshot(cwd, budget=None, depth=0):
 
 # Installed packages bring certificates and test keys. An ignored one is not the user's secret.
 DEPENDENCY_DIRS = {"node_modules", ".venv", "venv", "site-packages", "vendor", "target"}
+_LINT_IGNORE_DIRS = DEPENDENCY_DIRS | {".git", "__pycache__", ".tox", ".mypy_cache", ".pytest_cache", ".ruff_cache"}
+
+
+def _has_python_target(root: Path) -> bool:
+    """Return True when root contains ruff config or non-dependency Python files."""
+    if any((root / name).exists() for name in ("pyproject.toml", "ruff.toml", ".ruff.toml")):
+        return True
+    for _, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if d not in _LINT_IGNORE_DIRS]
+        if any(f.endswith(".py") for f in filenames):
+            return True
+    return False
 KEY_FILE = re.compile(r"(?i)\.(?:pem|key|p12|pfx)$|(?:^|/)id_(?:rsa|ed25519)[^/]*$")
 
 
@@ -1835,7 +1847,9 @@ def cmd_gates(a):
     if want("lint"):
         ran = False
         p = Path(cwd)
-        if shutil.which("ruff") and (list(p.glob("*.py")) or (p / "pyproject.toml").exists()):
+        has_python = _has_python_target(p)
+        has_ruff = shutil.which("ruff") is not None
+        if has_ruff and has_python:
             results.append(run_gate("lint:ruff", ["ruff", "check", "."], cwd)); ran = True
         scripts = [str(f) for f in p.rglob("*.sh") if ".git" not in f.parts][:200]
         if shutil.which("shellcheck") and scripts:
@@ -1845,7 +1859,8 @@ def cmd_gates(a):
         if (p / "node_modules/.bin/eslint").exists():
             results.append(run_gate("lint:eslint", [str(p / "node_modules/.bin/eslint"), "."], cwd)); ran = True
         if not ran:
-            results.append({"name": "lint", "status": "skipped", "detail": "no linter available"})
+            detail = "ruff not installed" if has_python and not has_ruff else "no matching files or installed linter"
+            results.append({"name": "lint", "status": "skipped", "detail": detail})
     if want("secrets"):
         try:
             detail = secret_hits(cwd)

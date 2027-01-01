@@ -857,5 +857,26 @@ class TestRelease(unittest.TestCase):
         self.assertEqual(check_release.check(), [])
 
 
+class TestLintTargetDiscovery(unittest.TestCase):
+    def test_finds_subfolder_py_and_ruff_toml_ignoring_deps(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            (root / ".venv" / "lib").mkdir(parents=True)
+            (root / ".venv" / "lib" / "dep.py").write_text("x = 1\n")
+            (root / "node_modules" / "pkg").mkdir(parents=True)
+            (root / "node_modules" / "pkg" / "helper.py").write_text("x = 1\n")
+            self.assertFalse(b3._has_python_target(root))
+
+            (root / "plugins" / "sub").mkdir(parents=True)
+            (root / "plugins" / "sub" / "mod.py").write_text("x = 1\n")
+            self.assertTrue(b3._has_python_target(root))
+
+            (root / "plugins" / "sub" / "mod.py").unlink()
+            self.assertFalse(b3._has_python_target(root))
+
+            (root / "ruff.toml").write_text("line-length = 100\n")
+            self.assertTrue(b3._has_python_target(root))
+
+
 if __name__ == "__main__":
     unittest.main()

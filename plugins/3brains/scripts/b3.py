@@ -707,7 +707,7 @@ def bounded(value):
     return int(value)
 
 
-def slice_name(value):
+def name_option(value):
     try:
         validate_slice(value)
     except ValueError as e:
@@ -730,7 +730,7 @@ def log_parser(rl):
     review.add_argument("--blocking", type=bounded)
     usage = actions.add_parser("usage")
     usage.add_argument("--continued", action="store_true", default=None)
-    usage.add_argument("--name", type=slice_name)
+    usage.add_argument("--name", type=name_option)
     usage.add_argument("--role", required=True, choices=["implementer", "reviewer", "planner", "orchestrator"])
     usage.add_argument("--tokens", required=True, type=bounded)
     usage.add_argument("--duration", dest="duration_s", type=bounded)

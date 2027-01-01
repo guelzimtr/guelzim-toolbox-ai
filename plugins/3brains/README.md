@@ -1,4 +1,4 @@
-# 3brains plugin (v0.4.1)
+# 3brains plugin (v0.5.0)
 
 Give Claude Code a development task and let three AI agents share the work: Antigravity (`agy`) plans it, Codex or Claude writes the code, and an independent reviewer checks the result. You get the changes in your working tree, with test results and a review verdict. Nothing is committed or pushed unless you ask.
 
@@ -77,7 +77,7 @@ Options:
 | Agent | Role | Can change your files? |
 |---|---|---|
 | **Claude** (your session) | Directs the run, writes the briefs, runs the gates, checks the result and reports | Yes, for small tasks and when it implements |
-| **agy** | Writes the plan | It is told not to and runs in plan mode, but `b3` does not check afterwards |
+| **agy** | Writes the plan | It is told not to and runs in plan mode. Any edit during its run is detected and reported |
 | **Codex** | Writes code; can stand in as reviewer in a read-only sandbox | Yes, in the workspace. Out-of-scope edits are detected and reported |
 | **`claude-developer`** | Writes code, usually its own part of a split | Yes |
 | **`security-reviewer`** | Reviews the merged result | No, its tools are read-only |
@@ -133,7 +133,7 @@ export B3_AGY_EXTRA_ARGS="--effort high"        # extra flags for agy
 - Usage-limit wording was taken from the CLIs, but a real limit has not been triggered in testing. If one is missed, [open an issue](../../CONTRIBUTING.md) with the redacted message.
 - Split worktrees start from your last commit, so they do not include uncommitted changes. Claude warns you about this.
 - The effort level sets agy's timeout only. To change how hard it thinks, use `B3_AGY_EXTRA_ARGS`.
-- Tested on Linux. macOS is supported by design but has not been tested. Windows is not supported.
+- Tested on Linux and macOS. The macOS tests use fake CLIs, not the real Codex and agy. Windows is not supported.
 
 ## More documentation
 

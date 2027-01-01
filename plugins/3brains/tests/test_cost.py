@@ -98,3 +98,37 @@ fi
         self.b3("limits", "clear", "codex")
         self.assertEqual(self.b3(*args, extra={"PATH": "/usr/bin:/bin", "B3_CODEX_BIN": "/missing/codex"}).returncode, 12)
         self.assertNotIn("tokens", json.loads(self.path.read_text().splitlines()[-1]))
+
+    def test_limits(self):
+        lite = self.log("task", "--class", "S", "--lite")
+        self.assertEqual(lite["max_rounds"], 1)
+        for task, limit in ((lite["task"], 1), (self.task, 3)):
+            args = ("--task", task, "--round", str(limit + 1))
+            for cmd in (("run", "codex", "--brief", "missing"), ("scope", "start"), ("gates",), ("review-diff",)):
+                result = self.b3(*cmd, *args)
+                self.assertEqual(result.returncode, 3, result.stderr)
+                self.assertIn("REFUSED", result.stdout)
+            self.assertEqual(self.log("review", "--verdict", "CHANGES_REQUIRED", *args)["round_limit"], limit)
+            self.log("extend", "--task", task, "--rounds", "1")
+            self.assertEqual(self.b3("scope", "start", "--read-only", *args).returncode, 0)
+        self.assertFalse(self.calls())
+        self.assertEqual(self.b3("review-diff", "--task", "", "--round", "0").returncode, 12)
+        for cmd in (("run", "codex", "--brief", "missing"), ("scope", "start", "--read-only")):
+            result = self.b3(*cmd, "--task", "t20000101T000000-abcdef")
+            self.assertEqual((result.returncode, result.stdout.split("\n")[0]), (12, "STATUS: ERROR"))
+        self.assertIn("is at the limit", self.log("review", "--verdict", "CHANGES_REQUIRED", "--task", lite["task"], "--round", "2")["note"])
+        self.assertEqual(self.log("review", "--verdict", "APPROVED", "--task", lite["task"], "--round", "2"), {})
+        self.path.write_text(json.dumps(dict(event="task", task=self.task, **{"class": "M"})) + "\n")
+        self.assertEqual(self.b3("gates", "--task", self.task, "--round", "4").returncode, 3)
+
+    def test_continued(self):
+        for n, total in enumerate((10, 30, 5)):
+            self.log("usage", "--task", self.task, "--role", "reviewer", "--tokens", str(total),
+                     "--round", str(n), "--continued")
+        other = self.log("task", "--class", "L")["task"]
+        for name, total in (("a", 50), ("b", 80), ("a", 70)):
+            self.log("usage", "--task", other, "--role", "implementer", "--name", name, "--tokens", str(total), "--continued")
+        self.assertEqual(self.log("cost")["by_class"]["L"]["by_agent"]["claude"]["tokens_reported"], 150)
+        report = self.log("cost")
+        self.assertEqual(report["by_agent"]["claude"]["tokens_reported"], 35 + 150)
+        self.assertEqual(report["reviews"]["claude"]["later"]["tokens_reported"], 25)

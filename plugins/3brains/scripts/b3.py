@@ -34,7 +34,7 @@ except ImportError:
     fcntl = None
 
 UTC = dt.timezone.utc
-VERSION = "0.5.0"
+VERSION = "0.6.0"
 
 EXIT_OK, EXIT_REFUSED, EXIT_LIMIT, EXIT_TRANSIENT, EXIT_ERROR, EXIT_SCOPE, EXIT_CONFLICT, EXIT_PERMISSION, EXIT_INCOMPLETE = 0, 3, 10, 11, 12, 13, 14, 15, 16
 
@@ -544,6 +544,42 @@ def tasks(rows):
             and isinstance(r.get("task"), str) and TASK_ID.fullmatch(r["task"]) and r.get("class") in CLASSES}
 
 
+def round_limit(a, cwd=None):
+    rows = read_log(cwd)[0]
+    limit = 3
+    extra = 0
+    for row in rows:
+        if row.get("task") != a.task:
+            continue
+        if row.get("event") == "task" and row.get("class") in CLASSES:
+            n = row.get("max_rounds")
+            limit = n if type(n) is int and n in (1, 3) else 3
+        if row.get("event") == "extend":
+            n = row.get("rounds")
+            if type(n) is int and 1 <= n <= 10:
+                extra += n
+    return limit + extra
+
+
+class RoundLimit(ValueError):
+    pass
+
+
+def check_round(a):
+    """Resolve the task before any work starts, and refuse a round above its limit."""
+    if a.task is not None:
+        task_fields(a, a.workdir)
+        limit = round_limit(a, a.workdir)
+        if a.round > limit:
+            raise RoundLimit(advice(a, limit))
+
+
+def advice(a, limit):
+    where = "above" if a.round > limit else "at"
+    return (f"round {a.round} is {where} the limit of {limit} for this task: stop, report the open findings "
+            f"to the user, and continue only if the user agrees, with `b3 runlog extend --task {a.task} --rounds 1`")
+
+
 def task_fields(a, cwd=None):
     if vars(a).get("task") is None:
         return {}
@@ -559,7 +595,7 @@ def runlog_summary(cwd=None):
     rows, _ = read_log(cwd)
     by = {}
     for r in rows:
-        if r.get("event") in ("task", "usage", "review", "gates", "outcome"):
+        if r.get("event") in ("task", "extend", "usage", "review", "gates", "outcome"):
             continue
         agent, status = r.get("agent", "?"), r.get("status", "?")
         if isinstance(agent, str) and isinstance(status, str):
@@ -604,6 +640,7 @@ def runlog_cost(cwd=None):
         classes[size]["by_agent"] = {}
         finished[size] = {}
     runs = []
+    previous, reviews = {}, {}
     for row in rows:
         task, event = row.get("task"), row.get("event")
         if not isinstance(task, str) or not TASK_ID.fullmatch(task):
@@ -626,6 +663,16 @@ def runlog_cost(cwd=None):
             agent = row["agent"]
             if agent == "claude" and type(row.get("tokens")) is int and 0 <= row["tokens"] <= 10**20:
                 seen["claude_usage"].add(task)
+                key = task, str(row.get("role")), str(row.get("name"))
+                total = row["tokens"]
+                prior = previous.get(key, 0)
+                if row.get("continued") is True and prior <= total:
+                    row = dict(row, tokens=total - prior)
+                previous[key] = total
+            if (agent == "claude" and row.get("role") == "reviewer") or (
+                    agent != "claude" and row.get("mode") == "review"):
+                phase = "later" if type(n) is int and n > 0 else "first"
+                add_usage(reviews.setdefault(agent, {}), phase, row)
             missing["runs_without_task"] += task is None
             missing["runs_without_tokens"] += (type(row.get("tokens")) is not int or
                                                not 0 <= row["tokens"] <= 10**20 or row.get("tokens_source") not in ("estimated", "reported"))
@@ -649,7 +696,7 @@ def runlog_cost(cwd=None):
         costs[size] = {agent: {key: value / count if value is not None else None
                                for key, value in stats.items() if key in METRICS}
                        for agent, stats in finished[size].items()} if count else None
-    return dict(by_class=classes, by_agent=agents, per_accepted_change=costs, missing=missing,
+    return dict(reviews=reviews, by_class=classes, by_agent=agents, per_accepted_change=costs, missing=missing,
                 notes=["Estimated tokens are a lower bound because they omit files read by agents.",
                        "Tokens of different agents are not comparable. There is no total over agents."])
 
@@ -660,16 +707,30 @@ def bounded(value):
     return int(value)
 
 
+def name_option(value):
+    try:
+        validate_slice(value)
+    except ValueError as e:
+        raise argparse.ArgumentTypeError(str(e)) from None
+    return value
+
+
 def log_parser(rl):
     actions = rl.add_subparsers(dest="action", required=True)
     actions.add_parser("add").add_argument("--kv", nargs="*", default=[])
     actions.add_parser("summary")
     actions.add_parser("cost")
-    actions.add_parser("task").add_argument("--class", choices=CLASSES, required=True)
+    task = actions.add_parser("task")
+    task.add_argument("--lite", action="store_true")
+    extend = actions.add_parser("extend")
+    extend.add_argument("--rounds", required=True, type=int, choices=range(1, 11))
+    task.add_argument("--class", choices=CLASSES, required=True)
     review = actions.add_parser("review")
     review.add_argument("--verdict", required=True, choices=["APPROVED", "APPROVED_WITH_COMMENTS", "CHANGES_REQUIRED"])
     review.add_argument("--blocking", type=bounded)
     usage = actions.add_parser("usage")
+    usage.add_argument("--continued", action="store_true", default=None)
+    usage.add_argument("--name", type=name_option)
     usage.add_argument("--role", required=True, choices=["implementer", "reviewer", "planner", "orchestrator"])
     usage.add_argument("--tokens", required=True, type=bounded)
     usage.add_argument("--duration", dest="duration_s", type=bounded)
@@ -677,7 +738,7 @@ def log_parser(rl):
     usage.add_argument("--effort", choices=["low", "medium", "high"])
     outcome = actions.add_parser("outcome")
     outcome.add_argument("--result", required=True, choices=RESULTS)
-    for parser in (review, usage, outcome):
+    for parser in (review, usage, outcome, extend):
         parser.add_argument("--task", required=True)
     for parser in (review, usage):
         parser.add_argument("--round", type=int, choices=range(100), metavar="0..99", required=parser is review)
@@ -685,7 +746,8 @@ def log_parser(rl):
 
 def log_event(a):
     if a.action == "task":
-        entry = {"task": time.strftime("t%Y%m%dT%H%M%S-") + uuid.uuid4().hex[:6], "class": vars(a)["class"]}
+        entry = {"task": time.strftime("t%Y%m%dT%H%M%S-") + uuid.uuid4().hex[:6], "class": vars(a)["class"],
+                 "max_rounds": 1 if a.lite else 3}
     else:
         task_fields(a)
         entry = {k: v for k, v in vars(a).items() if k not in ("cmd", "action") and v is not None}
@@ -694,6 +756,10 @@ def log_event(a):
     runlog_add(dict(entry, event=a.action))
     if a.action == "task":
         print(json.dumps(entry))
+    elif a.action == "review" and a.verdict == "CHANGES_REQUIRED":
+        limit = round_limit(a)
+        if a.round >= limit:
+            print(json.dumps(dict(round_limit=limit, note=advice(a, limit))))
     return 0
 
 
@@ -1063,7 +1129,7 @@ def prune(folder, pattern, days, keep=()):
             pass
 
 
-def prune_runs(runs, run_id):
+def prune_runs(runs, run_id, task=None):
     run_file = r"[0-9]{8}T[0-9]{6}-[0-9a-f]{6}\."
     prune(runs, run_file + "brief", 1, (run_id,))  # left behind by a killed run
     try:
@@ -1075,6 +1141,19 @@ def prune_runs(runs, run_id):
     prune(runs, run_file + "out", days, (run_id,))
     sd = runs.parent
     with state_lock(sd):
+        reviews = sd / "reviews"
+        if not reviews.is_symlink() and reviews.is_dir():
+            for folder in reviews.iterdir():
+                if folder.name == task or not TASK_ID.fullmatch(folder.name) or folder.is_symlink():
+                    continue
+                try:
+                    stamp = folder / "rounds.json"
+                    if not regular_path(stamp):
+                        stamp = folder
+                    if folder.is_dir() and stamp.stat().st_mtime < time.time() - days * 86400:
+                        shutil.rmtree(folder)
+                except OSError:
+                    pass
         try:
             manifest = split_manifest(sd / "worktrees.json", main_root(sd))
             if (sd / "patches").is_dir() and not (sd / "patches").is_symlink():
@@ -1183,7 +1262,7 @@ def run_checked(a, run_id, cleanup):
     runs = ensure_dir(sd / "runs")
     regular_path(runs / "runs.jsonl")
     entry = dict(task_fields(a, workdir), agent=agent, mode=mode, effort=effort, id=run_id, round=vars(a).get("round", 0))
-    prune_runs(runs, run_id)
+    prune_runs(runs, run_id, entry.get("task"))
     brief_text = read_input(Path(a.brief)).decode()
     progress("checking brief, limits and runtime state")
     hits = detect_leaks(brief_text)
@@ -1819,6 +1898,79 @@ def test_result(cmd, where, reason="", multiple=False):
 GATES = ("tests", "lint", "secrets", "sast", "audit")
 
 
+def snapshot(root, folder):
+    def git_path(name):
+        return (root / sh(["git", "rev-parse", "--git-path", name], cwd=root, check=True).stdout.rstrip("\n")).resolve()
+
+    index = git_path("index")
+    objects = ensure_dir(folder / "objects")
+    alternate = str(git_path("objects"))
+    if os.environ.get("GIT_ALTERNATE_OBJECT_DIRECTORIES"):
+        alternate += os.pathsep + os.environ["GIT_ALTERNATE_OBJECT_DIRECTORIES"]
+    with tempfile.TemporaryDirectory(dir=str(folder)) as tmp:
+        copy = Path(tmp) / "index"
+        if index.exists():
+            shutil.copy2(index, copy)  # git compares file times with the time of the index
+        env = dict(os.environ, GIT_INDEX_FILE=str(copy), GIT_OBJECT_DIRECTORY=str(objects),
+                   GIT_ALTERNATE_OBJECT_DIRECTORIES=alternate)
+        # Untracked files with a secret's name stay out of the stored objects.
+        withheld = [p for p in git_paths(["ls-files", "-z", "--others", "--exclude-standard"], root)
+                   if p and secret_name(Path(p).name)]
+        sh(["git", "add", "-A", "--", ":/"] + [":(top,exclude,literal)" + p for p in withheld], cwd=root, env=env, check=True)
+        tree = sh(["git", "write-tree"], cwd=root, env=env, check=True).stdout.strip()
+    return tree, env, withheld
+
+
+def review_diff(a):
+    root = repo_root(a.workdir).resolve()
+    sd = state_dir(root)
+    with state_lock(sd):
+        folder = ensure_dir(sd / "reviews" / a.task)
+        path = folder / "rounds.json"
+        rounds = read_state_json(path, {})
+        if not isinstance(rounds, dict) or any(
+                not re.fullmatch(r"0|[1-9][0-9]?", k) or not isinstance(v, str)
+                or not re.fullmatch(r"[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?", v) for k, v in rounds.items()):
+            raise ValueError("invalid rounds.json")
+        prior = max((int(k) for k in rounds if int(k) < a.round), default=None)
+        dest = folder / f"{a.round}.diff"
+        regular_path(dest)
+        tree, env, withheld = snapshot(root, folder)
+        result = dict(status="OK", round=a.round, since_round=prior, diff=None, files=[], omitted=withheld)
+        if prior is None:
+            result["note"] = "The first review covers the whole change."
+        else:
+            cmd = ["git", "diff", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames"]
+            pair = [rounds[str(prior)], tree]
+            names = sh(cmd + ["--name-only", "-z"] + pair, cwd=root, env=env, check=True).stdout
+            for name in names.split("\0"):
+                if name and name not in withheld:
+                    result["omitted" if secret_name(Path(name).name) else "files"].append(name)
+            patch = b""
+            if result["files"]:
+                proc = subprocess.run(cmd + pair + ["--", ":/"] + [":(top,exclude,literal)" + p for p in result["omitted"]], cwd=root, env=env,
+                                      capture_output=True, timeout=120)
+                if proc.returncode:
+                    raise RuntimeError(os.fsdecode(proc.stderr))
+                patch = redact(os.fsdecode(proc.stdout)).encode("utf-8", "surrogateescape")
+            write_atomic(dest, patch)
+            result["diff"] = str(dest)
+        rounds[str(a.round)] = tree
+        write_json_atomic(path, rounds)
+    print(json.dumps(result))
+    return EXIT_OK
+
+
+def lint_files(cwd, suffix):
+    root = Path(cwd)
+    try:
+        paths = map(Path, git_paths(["ls-files", "-z", "--cached", "--others", "--exclude-standard"], cwd))
+    except (RuntimeError, FileNotFoundError):
+        paths = (p.relative_to(root) for p in root.rglob("*" + suffix))
+    return [str(root / p) for p in paths if p.suffix == suffix and
+            not (DEPENDENCY_DIRS | {".git"}).intersection(p.parts) and (root / p).is_file()]
+
+
 def cmd_gates(a):
     cwd = str(Path(a.workdir or os.getcwd()).resolve())
     task_fields(a, cwd)
@@ -1835,17 +1987,23 @@ def cmd_gates(a):
     if want("lint"):
         ran = False
         p = Path(cwd)
-        if shutil.which("ruff") and (list(p.glob("*.py")) or (p / "pyproject.toml").exists()):
-            results.append(run_gate("lint:ruff", ["ruff", "check", "."], cwd)); ran = True
-        scripts = [str(f) for f in p.rglob("*.sh") if ".git" not in f.parts][:200]
-        if shutil.which("shellcheck") and scripts:
-            results.append(run_gate("lint:shellcheck", ["shellcheck"] + scripts, cwd)); ran = True
+        reasons = []
+        for tool, suffix, kind in (("ruff", ".py", "Python"), ("shellcheck", ".sh", "shell")):
+            files = lint_files(cwd, suffix)
+            if not files:
+                continue
+            if not shutil.which(tool):
+                reasons.append(f"{tool} is not installed ({kind} files found)")
+                continue
+            cmd = ["ruff", "check", "."] if tool == "ruff" else ["shellcheck"] + files[:200]
+            results.append(run_gate("lint:" + tool, cmd, cwd))
+            ran = True
         if shutil.which("golangci-lint") and (p / "go.mod").exists():
             results.append(run_gate("lint:golangci", ["golangci-lint", "run"], cwd)); ran = True
         if (p / "node_modules/.bin/eslint").exists():
             results.append(run_gate("lint:eslint", [str(p / "node_modules/.bin/eslint"), "."], cwd)); ran = True
         if not ran:
-            results.append({"name": "lint", "status": "skipped", "detail": "no linter available"})
+            results.append({"name": "lint", "status": "skipped", "detail": "; ".join(reasons) or "no files for a supported linter"})
     if want("secrets"):
         try:
             detail = secret_hits(cwd)
@@ -2179,9 +2337,11 @@ def main(argv=None):
     s.add_argument("--force", action="store_true"); s.add_argument("--slices", nargs="*", default=[]); s.add_argument("--slice"); s.add_argument("--files", nargs="*"); s.add_argument("--patches", nargs="*", default=[])
     g = sub.add_parser("gates"); g.add_argument("--workdir"); g.add_argument("--only"); g.add_argument("--test-cmd")
     rl = sub.add_parser("runlog"); log_parser(rl)
-    for parser in (r, g):
-        parser.add_argument("--task")
-        parser.add_argument("--round", type=int, choices=range(100), metavar="0..99", default=0)
+    diff = sub.add_parser("review-diff")
+    diff.add_argument("--workdir")
+    for parser in (r, g, sc, diff):
+        parser.add_argument("--task", required=parser is diff)
+        parser.add_argument("--round", type=int, choices=range(100), metavar="0..99", default=0, required=parser is diff)
     gd = sub.add_parser("guard"); gd.add_argument("action", choices=["on", "off", "status"])
     gd.add_argument("--write-root", action="append"); gd.add_argument("--ttl-min", type=int, default=240); gd.add_argument("--allow-commit", action="store_true")
     ap2 = sub.add_parser("agy-permissions"); ap2.add_argument("action", choices=["check", "apply", "print"])
@@ -2220,7 +2380,12 @@ def main(argv=None):
             print(json.dumps({"cleared": limits_clear(a.agent)})); return 0
     if a.cmd in ("run", "scope"):
         try:
+            if a.cmd == "run" or a.action == "start":
+                check_round(a)
             return cmd_run(a) if a.cmd == "run" else cmd_scope(a)
+        except RoundLimit as e:
+            emit([("STATUS", "REFUSED"), ("REASON", str(e))])
+            return EXIT_REFUSED
         except Exception as e:  # Always return a machine-readable status at this CLI boundary.
             emit([("STATUS", "ERROR"), ("RAW", error_line(e))])
             return EXIT_ERROR
@@ -2230,8 +2395,13 @@ def main(argv=None):
             raise
     if a.cmd == "split":
         return cmd_split(a)
-    if a.cmd == "gates":
-        return cmd_gates(a)
+    if a.cmd in ("gates", "review-diff"):
+        try:
+            check_round(a)
+        except RoundLimit as e:
+            print(json.dumps({"status": "REFUSED", "reason": str(e)}))
+            return EXIT_REFUSED
+        return cmd_gates(a) if a.cmd == "gates" else review_diff(a)
     if a.cmd == "runlog":
         if a.action == "summary":
             print(json.dumps(runlog_summary(), indent=2)); return 0

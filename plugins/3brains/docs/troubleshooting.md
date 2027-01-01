@@ -84,6 +84,10 @@ The built-in scan reports up to 50 locations and rule IDs. It reads each changed
 
 Review the paths and HEAD before continuing. A concurrent editor can trigger exit 13, including during review or planning. Check staged changes, ignored credentials, Git configuration, hooks and `.git/info`. `REFS_MOVED` names branches, tags or the stash that changed; your own commit or `git fetch --tags` during the run has the same effect. Use `git diff --cached` for findings marked `(staged)`. A failed final snapshot returns 12. Restore access to Git and inspect partial edits before retrying.
 
+## A round is refused (exit 3)
+
+The task has used all its rework rounds and the reviewer still asks for changes. Look at the open findings first: another round often means the task is too large or the plan is wrong. To continue anyway, run the `runlog extend` command from the message. See [Review rounds](reference.md#review-rounds).
+
 ## `split clean` refuses (exit 3)
 
 A worktree contains edits that were not collected, or ignored files such as build output. Look at them first. `split clean --force` deletes them.

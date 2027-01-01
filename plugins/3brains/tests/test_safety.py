@@ -1187,8 +1187,9 @@ class TestGuardTables(Base):
                                       "for GIT_WORK_TREE in /etc; do export GIT_WORK_TREE; " + cmd + "; done",
                                       "git() { echo /etc; }; cd " + top + " && touch x", "alias git=foo; " + cmd,
                                       "read GIT_CONFIG_COUNT; " + cmd, "PATH=/tmp/bin:$PATH; " + cmd, "export PATH=/tmp/bin; " + cmd,
-                                      "read PATH; " + cmd, "PA''TH=/tmp/bin; " + cmd, "hash -p /tmp/git git; " + cmd]},
-                   ["GIT_PAGER=cat git log", "echo $PATH ${PATH}; " + cmd, "MY_PATH=x; " + cmd])
+                                      "read PATH; " + cmd, "PA''TH=/tmp/bin; " + cmd, "hash -p /tmp/git git; " + cmd,
+                                      "export {PATH,PYTHONPATH}=/tmp/bin; " + cmd]},
+                   ["GIT_PAGER=cat git log", "echo $PATH ${PATH}; " + cmd, "MY_PATH=x; " + cmd, "hash -r; " + cmd])
 
     def test_find_groups_and_depth(self):
         edit = "-type f -exec sed -i s/a/b/ {} +"

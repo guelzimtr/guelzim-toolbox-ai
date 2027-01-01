@@ -1112,7 +1112,7 @@ TOPLEVEL = re.compile(r"\$\(\s*git\s+rev-parse\s+--show-toplevel\s*\)")
 GIT_ENV = {"GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_CEILING_DIRECTORIES", "GIT_DISCOVERY_ACROSS_FILESYSTEM",
            "GIT_IMPLICIT_WORK_TREE", "GIT_PREFIX", "GIT_NAMESPACE", "GIT_OBJECT_DIRECTORY", "GIT_INDEX_FILE"}
 GIT_TAINT = re.compile(r"GIT_\w+\+?=|\b(?:" + "|".join(sorted(GIT_ENV)) +
-                       r"|GIT_CONFIG\w*)\b|(?<![$\w{])PATH\b|\bhash\s+-|\bgit\s*\(\s*\)|\bfunction\s+git\b|\balias\s+[^;\n]*\bgit=")
+                       r"|GIT_CONFIG\w*)\b|(?<!\$)(?<!\$\{)\bPATH\b|\bhash\s+-\w*p|\bgit\s*\(\s*\)|\bfunction\s+git\b|\balias\s+[^;\n]*\bgit=")
 
 
 def check_shell(cmd, cwd, cfg, depth=0, state=None):

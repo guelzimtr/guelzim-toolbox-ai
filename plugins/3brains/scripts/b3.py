@@ -34,7 +34,7 @@ except ImportError:
     fcntl = None
 
 UTC = dt.timezone.utc
-VERSION = "0.6.0"
+VERSION = "0.7.0"
 
 EXIT_OK, EXIT_REFUSED, EXIT_LIMIT, EXIT_TRANSIENT, EXIT_ERROR, EXIT_SCOPE, EXIT_CONFLICT, EXIT_PERMISSION, EXIT_INCOMPLETE = 0, 3, 10, 11, 12, 13, 14, 15, 16
 
@@ -899,6 +899,13 @@ class WriteCheck:
         self.cwd, self.scope, self.read_only = str(repo_root(cwd)), scope, read_only
         self.protected = protected_snapshot(Path(self.cwd))
         self.head, self.refs, self.before = self._head(), self._refs(), dirty_snapshot(self.cwd)
+        self.fetched = self._fetch_heads()
+
+    def _fetch_heads(self):
+        common = Path(sh(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
+                         cwd=self.cwd, check=True).stdout.rstrip("\n"))
+        files = [common / "FETCH_HEAD", *common.glob("worktrees/*/FETCH_HEAD")]
+        return {str(p): p.stat().st_mtime_ns for p in files if p.is_file() and not p.is_symlink()}
 
     @classmethod
     def restore(cls, saved):
@@ -906,6 +913,10 @@ class WriteCheck:
         check.cwd, check.scope, check.read_only = saved["cwd"], saved["scope"], saved["read_only"]
         check.head, check.before, check.protected = saved["head"], saved["before"], saved["protected"]
         check.refs = saved["refs"]
+        check.fetched = saved.get("fetched")
+        if "fetched" in saved and (not isinstance(check.fetched, dict)
+                                   or not all(type(t) is int for t in check.fetched.values())):
+            raise ValueError("invalid fetch baseline")
         if (not isinstance(check.scope, list) or not all(isinstance(p, str) for p in check.scope)
                 or type(check.read_only) is not bool or not (check.scope or check.read_only)
                 or not isinstance(check.head, list) or len(check.head) != 2
@@ -927,6 +938,32 @@ class WriteCheck:
         out = git_paths(["for-each-ref", "--format=%(refname) %(objectname)", "refs/heads", "refs/tags", "refs/stash"], self.cwd)[0]
         return dict(line.split(" ", 1) for line in out.split("\n") if line)
 
+    def _fetched_tags(self, refs, changes):
+        tags = [r for r in changes if r.startswith("refs/tags/") and r not in self.refs]
+        if not tags or self.fetched is None:
+            return []
+        listed, fetched = set(), False
+        for path, stamp in self._fetch_heads().items():
+            if self.fetched.get(path) == stamp:
+                continue
+            fetched = True
+            for line in os.fsdecode(read_bytes(Path(path))).split("\n"):
+                match = re.match(r"([0-9a-f]+)\t[^\t]*\ttag '(.+)' of ", line)
+                if match and not line.endswith(" of ."):  # a fetch from the repository itself proves nothing
+                    listed.add(("refs/tags/" + match[2], match[1]))
+        if not fetched:
+            return []
+        result = []
+        for tag in tags:
+            oid = refs[tag]
+            commit = git_bytes(["rev-parse", "--verify", "-q", oid + "^{commit}"], self.cwd, check=False)
+            if commit.returncode:
+                continue
+            if ((tag, oid) in listed or git_paths(["for-each-ref", "--count=1", "--contains",
+                                                   commit.stdout.decode().strip(), "refs/remotes"], self.cwd)[0]):
+                result.append(tag)
+        return result
+
     def changed(self):
         """(changed paths, HEAD move or "", moved refs). A commit made during the run cannot hide its files."""
         paths, head, moved = set(changed_paths(self.before, dirty_snapshot(self.cwd))), self._head(), ""
@@ -936,7 +973,10 @@ class WriteCheck:
             moved = f"{' '.join(self.head)} -> {' '.join(head)}"
             paths |= set(filter(None, git_paths(["diff", "--ignore-submodules=none", "--name-only", "--no-renames", "-z",
                                                  self.head[0] or EMPTY_TREE, head[0] or EMPTY_TREE], str(repo_root(self.cwd)))))
-        return sorted(paths), moved, changed_paths(self.refs, self._refs())
+        refs = self._refs()
+        changes = changed_paths(self.refs, refs)
+        self.new_tags = self._fetched_tags(refs, changes)
+        return sorted(paths), moved, sorted(set(changes) - set(self.new_tags))
 
     def report(self):
         """Return (fields, ok, changed count). ok is None when the check itself could not be done."""
@@ -952,6 +992,8 @@ class WriteCheck:
             fields.append(("HEAD_MOVED", moved))
         if refs:
             fields.append(("REFS_MOVED", json.dumps(refs)))
+        if self.new_tags:
+            fields.extend([("NEW_TAGS", json.dumps(self.new_tags)), ("NOTE", "a fetch during the run brought new tags")])
         if self.read_only and (bad or moved or refs):
             fields.append(("NOTE", "read-only run changed state; another program may have made the change"))
         return fields, not (bad or moved or refs), len(paths)
@@ -1500,7 +1542,41 @@ def split_conflict(reason):
     return EXIT_CONFLICT
 
 
-def split_create(a, root, manifest, mf, registered):
+MAIN_SCOPE = "split:main"
+
+
+def split_error(reason):
+    print(json.dumps({"status": "ERROR", "error": reason}))
+    return EXIT_ERROR
+
+
+def check_main(root, scopes, tags):
+    """EXIT_OK, or the exit code after printing why the main checkout is not as recorded. Adds fetched tags to tags."""
+    if MAIN_SCOPE not in scopes:
+        return split_error("no baseline of the main checkout: inspect it, then repeat with --accept-main")
+    try:
+        check = WriteCheck.restore(scopes[MAIN_SCOPE])
+        if (check.cwd != str(root) or check.scope or not check.read_only
+                or not all(isinstance(v, str) for v in check.refs.values())
+                or not all(isinstance(v, list) and len(v) >= 2 for v in check.before.values())):
+            raise ValueError("invalid main scope")
+    except (KeyError, TypeError, ValueError):
+        return split_error("invalid baseline of the main checkout: inspect it, then repeat with --accept-main")
+    fields, ok, _ = check.report()
+    data = dict(fields)
+    if ok is None:
+        return split_error(data["SCOPE_CHECK"])
+    tags.extend(json.loads(data.get("NEW_TAGS", "[]")))
+    if not ok:
+        print(json.dumps({"status": "MAIN_CHANGED", "changed_files": json.loads(data["CHANGED_FILES"]),
+                          "head_moved": data.get("HEAD_MOVED", ""), "refs_moved": json.loads(data.get("REFS_MOVED", "[]")), "new_tags": tags,
+                          "error": "the main checkout changed since split create or the last apply: "
+                                   "inspect it, then repeat with --accept-main if the change is intended"}))
+        return EXIT_SCOPE
+    return EXIT_OK
+
+
+def split_create(a, root, manifest, mf, registered, scopes, tags=()):
     if not a.slices or len(set(a.slices)) != len(a.slices):
         raise ValueError("create requires at least one slice and no duplicates")
     head = worktree_head(root)
@@ -1516,6 +1592,8 @@ def split_create(a, root, manifest, mf, registered):
             reused.append(name)
         elif path.exists() or path.is_symlink() or path in registered:
             return split_conflict(f"untracked worktree path already exists: {path}")
+    baseline = WriteCheck(root, [], True) if not manifest or a.accept_main else None
+    previous = manifest.copy()
     created = []
     try:
         for name in a.slices:
@@ -1527,13 +1605,20 @@ def split_create(a, root, manifest, mf, registered):
             manifest[name] = {"path": str(path), "head": head, "collected": None}
         if created:
             write_json_atomic(mf, manifest)
-    except (OSError, RuntimeError, subprocess.TimeoutExpired):
+        if baseline:
+            try:
+                write_json_atomic(mf.parent / "scopes.json", {**scopes, MAIN_SCOPE: vars(baseline)})
+            except (ValueError, *SNAPSHOT_ERRORS):
+                if created:
+                    write_json_atomic(mf, previous)
+                raise
+    except (ValueError, *SNAPSHOT_ERRORS):
         registered = registered_worktrees(root)
         for path in reversed(created):
             if verified_worktree(root, path, registered):
                 sh(["git", "worktree", "remove", "--force", str(path)], cwd=root)
         raise
-    print(json.dumps({"worktrees": res, "reused": reused, "main_dirty": dirty,
+    print(json.dumps({"worktrees": res, "reused": reused, "main_dirty": dirty, "new_tags": list(tags),
                       "warning": "worktrees start from HEAD; uncommitted changes in main are not included" if dirty else ""}, indent=2))
     return EXIT_OK
 
@@ -1582,7 +1667,7 @@ def patch_paths(patch, root):
     return paths
 
 
-def split_apply(a, root):
+def split_apply(a, root, manifest, path, scopes, tags=()):
     seen, overlap, patches = set(), set(), []
     for name in a.patches:
         patch = read_input(Path(name))
@@ -1613,8 +1698,16 @@ def split_apply(a, root):
         result = git_bytes(["apply"], root, combined, check=False)
         if result.returncode:
             return split_conflict(os.fsdecode(result.stderr).strip())
+    if manifest and (remaining or a.accept_main):
+        try:
+            scopes[MAIN_SCOPE] = vars(WriteCheck(root, [], True))
+            write_json_atomic(path, scopes)
+        except (ValueError, *SNAPSHOT_ERRORS) as e:
+            if remaining:
+                return split_error("patches ARE applied but the new state could not be saved: " + error_line(e))
+            raise
     print(json.dumps({"status": "ALREADY_APPLIED" if not remaining else "APPLIED",
-                      "patches": [name for name, _ in remaining], "skipped": skipped}))
+                      "patches": [name for name, _ in remaining], "skipped": skipped, "new_tags": list(tags)}))
     return EXIT_OK
 
 
@@ -1661,11 +1754,22 @@ def split_clean(a, root, manifest, mf, registered):
         del manifest[name]
         write_json_atomic(mf, manifest)
         removed.append(name)
+    if not manifest:
+        path = mf.parent / "scopes.json"
+        try:
+            scopes = read_state_json(path, {})
+            if isinstance(scopes, dict) and MAIN_SCOPE in scopes:
+                del scopes[MAIN_SCOPE]
+                write_json_atomic(path, scopes)
+        except (OSError, ValueError) as e:
+            print(f"the recorded state of the main checkout was not removed: {error_line(e)}", file=sys.stderr)
     print(json.dumps({"status": "CLEANED", "slices": removed}))
     return EXIT_OK
 
 
 def cmd_split(a):
+    if a.accept_main and a.action not in ("create", "apply"):
+        raise ValueError("--accept-main requires create or apply")
     root = main_root()
     for name in ([a.slice] if a.action == "collect" else a.slices):
         validate_slice(name)
@@ -1676,13 +1780,30 @@ def cmd_split(a):
             raise ValueError("split create requires a main worktree with its own .git directory (no separate git dir or submodule)")
     sd = state_dir(root)
     with state_lock(sd):
-        if a.action == "apply":
-            return split_apply(a, root)
         mf = sd / "worktrees.json"
         manifest = split_manifest(mf, root)
+        if a.action in ("create", "apply"):
+            path = sd / "scopes.json"
+            try:
+                scopes = read_state_json(path, {})
+                reason = "" if isinstance(scopes, dict) else "not an object"
+            except (OSError, ValueError) as e:
+                reason = error_line(e)
+            if reason:
+                return split_error(f"{path} cannot be read ({reason}). Restore access to it. If it is damaged, move it aside, "
+                                   "inspect the main checkout and repeat with --accept-main")
+            tags = []
+            if a.action == "apply" and not manifest:
+                scopes.pop(MAIN_SCOPE, None)
+            if not a.accept_main and (manifest or a.action == "apply"):
+                error = check_main(root, scopes, tags)
+                if error:
+                    return error
+            if a.action == "apply":
+                return split_apply(a, root, manifest, path, scopes, tags)
         registered = registered_worktrees(root)
         if a.action == "create":
-            return split_create(a, root, manifest, mf, registered)
+            return split_create(a, root, manifest, mf, registered, scopes, tags)
         if a.action == "collect":
             return split_collect(a, root, manifest, mf, registered)
         if a.action == "clean":
@@ -2334,6 +2455,7 @@ def main(argv=None):
     sc.add_argument("--name", default="default"); sc.add_argument("--workdir")
     sc.add_argument("--files", default=""); sc.add_argument("--read-only", action="store_true")
     s = sub.add_parser("split"); s.add_argument("action", choices=["create", "collect", "apply", "clean"])
+    s.add_argument("--accept-main", action="store_true")
     s.add_argument("--force", action="store_true"); s.add_argument("--slices", nargs="*", default=[]); s.add_argument("--slice"); s.add_argument("--files", nargs="*"); s.add_argument("--patches", nargs="*", default=[])
     g = sub.add_parser("gates"); g.add_argument("--workdir"); g.add_argument("--only"); g.add_argument("--test-cmd")
     rl = sub.add_parser("runlog"); log_parser(rl)

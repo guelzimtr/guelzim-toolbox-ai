@@ -64,7 +64,7 @@ Every agent run checks the working tree, including previously dirty files, stage
 - hooks from `core.hooksPath` that are outside the repository or ignored by git. Other hook files in the repository follow the scope like any file;
 - ignored credentials.
 
-The report lists paths and ref names, never contents. Another process, or a commit of your own during the run, can cause a violation. So can a `git fetch` or `git pull` that brings new tags: it gives `REFS_MOVED`. Inspect the diff before retrying.
+The report lists paths and ref names, never contents. Another process, or a commit of your own during the run, can cause a violation. A `git fetch` during the run does not: tags it brought are listed as `NEW_TAGS`, without a violation. A tag counts as fetched if a fetch ran in the meantime and it was listed there or points to a commit on a remote branch. A tag made by hand on such a commit, during a run with a fetch, looks the same, and so does one fetched from a copy of the repository. Check `NEW_TAGS`; `split` reports it as `new_tags`. Inspect the diff before retrying.
 
 Ignored names include `.env` and its variants except example, sample, template and dist, extensionless credentials and credentials data files, key files and protected rc files. Ignored key and certificate files (`*.pem`, `*.key`, `*.p12`, `*.pfx`, `id_rsa*`, `id_ed25519*`) inside `node_modules`, `.venv`, `venv`, `site-packages`, `vendor` or `target` do not count, because installed packages contain them. Other ignored files and ignored runtime state under `.3brains/` escape this check.
 
@@ -76,9 +76,9 @@ A dirty submodule or an untracked nested repository is reported as one path when
 |---|---|
 | `setup-agy`, `agy-permissions apply` | Adds missing rules only. An unchanged file is not touched. Every change creates a new backup. |
 | `guard on` / `guard off` | Renews the guard / does nothing if it is already off. |
-| `split create` | Reuses clean worktrees at the current commit. Stops if one is modified, outdated or was not created by the plugin. |
+| `split create` | Reuses clean worktrees at the current commit. Stops if one is modified, outdated or was not created by the plugin, or if the main checkout changed since the split began. |
 | `split collect` | Writes the same patch if nothing changed. |
-| `split apply` | Skips patches that are already applied. |
+| `split apply` | Skips patches that are already applied. Stops if the main checkout changed since the last apply. |
 | `split clean` | Does nothing if everything is already removed. |
 
 `b3 run` is different: it calls the agent again and can change files. After a failed run, look at the changes before repeating it.

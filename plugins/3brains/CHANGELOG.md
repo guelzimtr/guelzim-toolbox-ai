@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.7.0] - 2027-01-01
+
+To check when upgrading: finish or clean up a running split first. `split apply` now needs the state that `split create` records. For a split started by an older version, inspect the main checkout and add `--accept-main`.
+
+- Split runs: `split create` records the state of the main checkout, and `split create` and `split apply` refuse with `MAIN_CHANGED` when it changed. `--accept-main` continues after an intended change. The manual scope check is gone from the protocol (#11).
+- Scope check: Tags that a `git fetch` brings during a run are listed as `NEW_TAGS` and no longer fail it (#10).
+
 ## [0.6.0] - 2027-01-01
 
 To check when upgrading: the lint gate now finds Python and shell files in subfolders, so a project whose lint was skipped before can fail it.

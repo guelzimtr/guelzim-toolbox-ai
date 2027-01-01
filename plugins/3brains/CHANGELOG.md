@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.5.0] - 2027-01-01
 
 To check when upgrading: with the guard on, a wildcard in Bash no longer matches hidden files unless it starts with a dot, so `cat *` passes where a `.env` exists.
 
@@ -10,6 +10,7 @@ To check when upgrading: with the guard on, a wildcard in Bash no longer matches
 - Guard: Treat `[^...]` as a negated set, as Bash and `find` do. `rm -rf .[^.]*` is refused in a repository root.
 - Secret scan: Accept ordinary words in `page_token`, `next_token`, `next_page_token`, `continuation_token` and `csrf_token` (#8).
 - Tests run on Python 3.8, 3.11 and 3.14 on Linux and on Python 3.14 on macOS, with `ruff` as a linter (#13).
+- README: Say that edits during an agy run are detected, and that the tests run on macOS (#34).
 
 ## [0.4.1] - 2026-12-26
 
